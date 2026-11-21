@@ -1,0 +1,37 @@
+# ADR-0005：传输协议支持策略
+
+- 状态：已接受
+- 落盘日期：2026-11-19
+- 关联：ADR-0004、ADR-0016、ADR-0018
+
+## 决策
+
+TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实现路径如下：
+
+| 协议 | Tokio 后端 | Compio 后端 | 备注 |
+|---|---|---|---|
+| **TCP** | `tokio::net::TcpListener` + `proxy-protocol-rs` | `compio::net::TcpListener` | 两端均成熟 |
+| **KCP** | `rust_tokio_kcp`（开箱即用，自带 AES+FEC） | 无现成 crate，基于 sans-IO KCP + `compio::net::UdpSocket` 自定义驱动 | Compio 侧为主要工程成本 |
+| **QUIC** | `quinn`（基于 `quinn-proto`） | `compio-quic`（基于 `quinn-proto`） | 双运行时支持最完整，共享协议核心 |
+
+## 理由
+
+- QUIC 是双运行时下支持最完整的传输，`quinn-proto` 被两边复用，协议行为一致。
+- KCP 核心算法是 sans-IO 的，天然适合在 Compio 侧用自定义 UDP 驱动接入；但这项工作量大，放在最后。
+- TCP 两端均成熟，作为 P0 阶段的验证载体。
+
+## 后果
+
+- KCP 在 Tokio 侧先行验证隧道行为，Compio 侧 KCP 作为 P6 任务。
+- 端口规划：TCP、KCP(UDP)、QUIC(UDP) 各占独立端口；安全组同时放行 TCP 与对应 UDP。
+- KCP 在公网 NAT 下需心跳/保活（UDP 空闲超时敏感）。
+
+> 依赖核实（2026-11-19）：`rust_tokio_kcp` 0.2.5 确实内置 AES-CFB 与 Reed-Solomon FEC，但其 AES 为**无认证**的 CFB 模式，不可替代应用层 AEAD（见 ADR-0008、ADR-0011）；该 crate 下载量仅数百，需锁版本并隔离适配层。详见评审报告 G-18。
+>
+> 2026-11-20：TCP 入口的 PP 实现由 `proxy-protocol-rs` 改为 `proxy-header`（运行时无关，ADR-0015）；上表相应单元格按此理解。
+>
+> 同一构建只选一个后端列（ADR-0017）；表里的 Tokio 与 Compio 两列不能在同一个二进制中同时存在。
+
+## 备选方案
+
+仅在单一运行时上支持全部传输。因无法满足双运行时要求而否决。

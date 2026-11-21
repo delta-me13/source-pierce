@@ -1,0 +1,12 @@
+[package]
+name = "srcp-proxy"
+description = "PROXY protocol v1/v2 解析与构造（运行时无关）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

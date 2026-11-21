@@ -1,0 +1,49 @@
+//! 传输层：编译期选择后端，并提供具体的套接字类型。
+//!
+//! 按 ADR-0017：
+//!
+//! - `tokio-backend` 与 `compio-backend` **互斥**，同时启用或都不启用都是编译错误；
+//! - 每个后端暴露同形的 [`Stream`] / [`Listener`] / [`connect`] / [`accept`] /
+//!   [`spawn_connection`]；
+//! - [`TunnelStream`] 是当前后端的具体类型别名，不是 `dyn`，也没有 `Send` 约束；
+//! - 换后端 = 换二进制，运行时不切换。
+//!
+//! 当前骨架只接入了 TCP（`tcp` feature）。KCP / QUIC 将在 P3–P6 加入；
+//! 届时 `Stream` 会从类型别名演进为与后端无关的具体枚举（仍然不使用 `dyn`）。
+
+#![forbid(unsafe_code)]
+
+#[cfg(all(feature = "tokio-backend", feature = "compio-backend"))]
+compile_error!("srcp-transport: tokio-backend 与 compio-backend 互斥，只能启用一个");
+
+#[cfg(not(any(feature = "tokio-backend", feature = "compio-backend")))]
+compile_error!("srcp-transport: 必须启用 tokio-backend 或 compio-backend 之一");
+
+#[cfg(not(feature = "tcp"))]
+compile_error!("srcp-transport: 当前骨架仅实现 tcp 传输，请启用 tcp feature");
+
+#[cfg(feature = "tokio-backend")]
+#[path = "tokio/mod.rs"]
+mod backend;
+
+#[cfg(all(not(feature = "tokio-backend"), feature = "compio-backend"))]
+#[path = "compio/mod.rs"]
+mod backend;
+
+#[cfg(any(feature = "tokio-backend", feature = "compio-backend"))]
+pub use backend::BACKEND;
+
+#[cfg(all(
+    feature = "tcp",
+    any(feature = "tokio-backend", feature = "compio-backend")
+))]
+pub use backend::{Listener, Stream, accept, connect, spawn_connection};
+
+/// 当前后端的具体流类型。
+///
+/// 上层用它做泛型单态化；不要在这里引入 `Box<dyn ...>`。
+#[cfg(all(
+    feature = "tcp",
+    any(feature = "tokio-backend", feature = "compio-backend")
+))]
+pub type TunnelStream = Stream;

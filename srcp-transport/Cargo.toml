@@ -1,0 +1,29 @@
+[package]
+name = "srcp-transport"
+description = "传输层：后端选择、TCP/KCP/QUIC 连接与驱动"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tcp"]
+
+# TCP 传输（P0 起可用）
+tcp = []
+# KCP 传输（P4 起接入）
+# kcp = []
+# QUIC 传输（P3 起接入）
+# quic = []
+
+# 后端互斥：同一构建只能启用一个
+tokio-backend = ["dep:tokio"]
+compio-backend = ["dep:compio"]
+
+[dependencies]
+srcp-core.workspace = true
+
+tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util"] }
+compio = { workspace = true, optional = true, features = ["runtime", "net"] }

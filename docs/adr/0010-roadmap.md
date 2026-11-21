@@ -1,0 +1,42 @@
+# ADR-0010：实施路线
+
+- 状态：已接受（2026-11-20 按“连接池 + UDP 必选”修订阶段内容）
+- 日期：2026-11-19（2026-11-20 修订）
+- 关联：全部
+
+## 决策
+
+按以下顺序推进，每阶段可独立验证：
+
+| 阶段 | 内容 | 运行时侧重点 |
+|---|---|---|
+| **P0** | Tokio + TCP + 帧协议 + 服务端身份签名 + 每客户端 token + 临时 X25519 + 应用层 AEAD + zstd + `src_addr` 透传 + 单数据连接 | 全链路验证 |
+| **P1** | 数据连接池（固定 `N` / `auto`）+ 出口 PROXY header 注入（v1/v2 可配） | 连接池在客户端侧，PP 运行时无关 |
+| **P2** | UDP 转发（`Datagram` 帧、映射表、超时/丢弃策略）+ 入口 PROXY 解析（`trusted_proxies` 强制） | UDP 在服务端/客户端两侧，PP 支持反代部署 |
+| **P3** | Tokio + QUIC（`quinn`） | 成熟生态快速验证 |
+| **P4** | Tokio + KCP（`rust_tokio_kcp`） | 弱网场景 |
+| **P5** | Compio 后端：TCP + QUIC（`compio-quic`） | 验证 completion-based I/O 收益 |
+| **P6** | Compio 后端：KCP（sans-IO + `compio::net::UdpSocket`） | 工作量最大，最后攻克 |
+
+## 当前进度
+
+- **2026-11-20：P0 骨架落地。** Cargo workspace 与五个 crate 建立；`srcp-core` 完成 10 字节帧头编解码（含单测）；`srcp-transport` 完成 Tokio/Compio 编译期互斥与 TCP 同形接口；`srcp-proxy` 固定版本枚举与长度常量。握手、AEAD、会话状态机与流控仍在 P0 内待做。
+
+## 理由
+
+Tokio 生态可快速交付核心能力（帧协议、PROXY、加密压缩、真实 IP 链路）；Compio 作为可替换后端，在核心链路稳定后逐步接入，避免早期双线并行阻塞交付。
+
+2026-11-20 的两次范围调整：
+
+- **连接池**放在 P1 而不是 P0：P0 先用单连接把帧协议、AEAD、真实 IP 链路跑通；`Attach` 帧与池化逻辑在协议层预留，P1 再启用，避免 P0 同时调状态机与扩缩容。
+- **UDP 转发**从“不做”改为 v1 必选，放在 P2：它依赖 `Open.proto`、`Datagram` 分片与映射表，但不需要等 QUIC/KCP；与入口 PP 同阶段，二者都是“公网边界”能力。
+
+## 后果
+
+- P0–P2 交付最小可用版本；P3–P4 补齐 Tokio 侧全传输；P5–P6 完成 Compio 后端。
+- P1/P2 的体量明显大于原计划：P1 含池化与出口 PP，P2 含 UDP 与入口 PP。若排期紧，可拆成 P1a（池）、P1b（出口 PP）、P2a（UDP）、P2b（入口 PP），阶段编号不变。
+- 应用层 AEAD 从 P0 起对 TCP/KCP 强制生效；P3/P5 的 QUIC 依赖 TLS 1.3，不再叠应用层 AEAD，业务帧 `flags.bit1=0`。
+- 后端在**编译期互斥**（ADR-0017）：P5/P6 是独立构建，不是同一二进制内的运行时开关；发布物按后端分两套，跨后端对比用两个进程。
+- Compio 侧 KCP（P6）仍是最大不确定性；连接池与 UDP 不改变这条关键路径。
+
+> 依赖与选型提醒（2026-11-20）：P2 的入口 PP 使用 `proxy-header`（运行时无关），不使用硬依赖 Tokio 的 `proxy-protocol-rs`；P4 的 `rust_tokio_kcp` 采用率较低，需适配层隔离并锁版本。

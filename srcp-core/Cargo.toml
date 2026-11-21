@@ -1,0 +1,13 @@
+[package]
+name = "srcp-core"
+description = "sans-IO 协议核心：帧编解码、握手、AEAD、流控"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "srcp-server"
+description = "透源服务端：公网入口、隧道注册与连接池"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tokio-backend"]
+tokio-backend = ["srcp-transport/tokio-backend"]
+compio-backend = ["srcp-transport/compio-backend"]
+
+[dependencies]
+srcp-core.workspace = true
+srcp-proxy.workspace = true
+srcp-transport = { workspace = true, features = ["tcp"] }

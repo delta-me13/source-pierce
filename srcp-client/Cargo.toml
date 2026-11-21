@@ -1,0 +1,19 @@
+[package]
+name = "srcp-client"
+description = "透源客户端：内网侧连接池与转发"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["tokio-backend"]
+tokio-backend = ["srcp-transport/tokio-backend"]
+compio-backend = ["srcp-transport/compio-backend"]
+
+[dependencies]
+srcp-core.workspace = true
+srcp-proxy.workspace = true
+srcp-transport = { workspace = true, features = ["tcp"] }
