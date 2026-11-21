@@ -10,10 +10,16 @@ workspace = true
 
 [features]
 default = ["tokio-backend"]
-tokio-backend = ["srcp-transport/tokio-backend"]
+tokio-backend = ["srcp-transport/tokio-backend", "dep:tokio"]
 compio-backend = ["srcp-transport/compio-backend"]
 
 [dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ring.workspace = true
+serde.workspace = true
+toml.workspace = true
 srcp-core.workspace = true
-srcp-proxy.workspace = true
 srcp-transport = { workspace = true, features = ["tcp"] }
+
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }

@@ -2,8 +2,9 @@
 
 内网穿透工具：公网入口 + 内网客户端，支持 TCP / UDP 隧道、连接池与 PROXY protocol。
 
-> **状态：P0 骨架。** Workspace、编译期后端选择、帧头编解码已就位；握手、加密、
-> 流控与转发尚未实现。路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
+> **状态：P0 可用（Tokio + TCP）。** 身份签名、token 认证、临时 X25519、
+> 应用层 AEAD、zstd、控制连接注册、单数据连接 `Attach` 与 TCP 转发已打通。
+> 使用说明见 [P0 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
 
 ## 结构
 
@@ -18,21 +19,35 @@
 `srcp-core` 不依赖异步运行时，协议逻辑可在普通单元测试中驱动；
 I/O 由 `srcp-transport` 的 driver 负责搬运。
 
-## 构建
+## 快速开始
+
+```bash
+cargo build -p srcp-server -p srcp-client
+
+# 生成服务端身份密钥与客户端 token（token 只打印一次）
+./target/debug/srcp-server keygen --out keys/server-k1.key
+./target/debug/srcp-server token
+
+# 按 docs/p0-usage.md 填写 server.toml / client.toml
+./target/debug/srcp-server --config server.toml
+./target/debug/srcp-client --config client.toml
+```
+
+完整的配置字段、端口绑定规则与验证方式见 [P0 使用说明](docs/p0-usage.md)。
 
 默认使用 Tokio 后端：
 
 ```bash
 cargo build --workspace
-cargo run -p srcp-server
 cargo test --workspace
 ```
 
-Compio 构建（与 Tokio **互斥**，需要按二进制切换）：
+Compio 构建（与 Tokio **互斥**，需要按二进制切换；P0 只编译不运行）：
 
 ```bash
-cargo run -p srcp-server --no-default-features --features compio-backend
 cargo check -p srcp-transport --no-default-features --features compio-backend,tcp
+cargo check -p srcp-server --no-default-features --features compio-backend
+cargo check -p srcp-client --no-default-features --features compio-backend
 ```
 
 ### 后端是编译期的
@@ -61,6 +76,7 @@ TCP/KCP 的会话密钥来自每连接临时 X25519，token 与固定身份私�
 
 ## 文档
 
+- [P0 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
 - [ADR 索引](docs/adr/README.md) — 已冻结的架构决策与状态
 - [线格式 v1](docs/protocol/wire-v1.md) — 帧头、握手、流控与 UDP
 - [架构评审 2026-11-19](docs/architecture/review-2026-11-19.md) — 缺口清单
@@ -73,4 +89,6 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check -p srcp-transport --no-default-features --features compio-backend,tcp
+cargo check -p srcp-server --no-default-features --features compio-backend
+cargo check -p srcp-client --no-default-features --features compio-backend
 ```

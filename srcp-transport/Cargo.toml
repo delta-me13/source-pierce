@@ -19,11 +19,11 @@ tcp = []
 # quic = []
 
 # 后端互斥：同一构建只能启用一个
-tokio-backend = ["dep:tokio"]
+tokio-backend = ["dep:tokio", "dep:srcp-core"]
 compio-backend = ["dep:compio"]
 
 [dependencies]
-srcp-core.workspace = true
+srcp-core = { workspace = true, optional = true }
 
 tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util"] }
 compio = { workspace = true, optional = true, features = ["runtime", "net"] }

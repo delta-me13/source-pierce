@@ -33,6 +33,8 @@ mod backend;
 #[cfg(any(feature = "tokio-backend", feature = "compio-backend"))]
 pub use backend::BACKEND;
 
+#[cfg(feature = "tokio-backend")]
+pub use backend::{FramedRead, FramedStream, FramedWrite};
 #[cfg(all(
     feature = "tcp",
     any(feature = "tokio-backend", feature = "compio-backend")

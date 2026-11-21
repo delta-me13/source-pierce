@@ -20,7 +20,8 @@
 
 ## 当前进度
 
-- **2026-11-20：P0 骨架落地。** Cargo workspace 与五个 crate 建立；`srcp-core` 完成 10 字节帧头编解码（含单测）；`srcp-transport` 完成 Tokio/Compio 编译期互斥与 TCP 同形接口；`srcp-proxy` 固定版本枚举与长度常量。握手、AEAD、会话状态机与流控仍在 P0 内待做。
+- **2026-11-20：P0 骨架落地。** Cargo workspace 与五个 crate 建立；`srcp-core` 完成 10 字节帧头编解码（含单测）；`srcp-transport` 完成 Tokio/Compio 编译期互斥与 TCP 同形接口；`srcp-proxy` 固定版本枚举与长度常量。
+- **2026-11-21：P0 全链路可用（Tokio + TCP）。** `srcp-core` 补齐握手、HandshakeError、身份签名、token HMAC、临时 X25519、AEAD/重密钥、zstd、流级窗口与帧 payload 编解码；`srcp-transport` 增加 Tokio 帧驱动；`srcp-server` / `srcp-client` 实现配置、密钥/token 工具、控制连接注册、单数据连接 `Attach` 与 TCP 转发。使用说明见 `docs/p0-usage.md`。
 
 ## 理由
 

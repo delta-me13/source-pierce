@@ -14,12 +14,19 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
 bytes = "1"
+pem = "3"
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+toml = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+zstd = { version = "0.13", default-features = false }
 
 srcp-core = { path = "srcp-core" }
 srcp-transport = { path = "srcp-transport", default-features = false }
-srcp-proxy = { path = "srcp-proxy" }
 
 tokio = { version = "1", default-features = false }
 compio = { version = "0.19", default-features = false }
@@ -32,7 +39,3 @@ dbg_macro = "deny"
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"
-
-[workspace.registry]
-default = "crates-io"
-global-min-publish-age = "4 days"

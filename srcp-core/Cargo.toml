@@ -10,4 +10,8 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
+pem.workspace = true
+ring.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
+zstd.workspace = true

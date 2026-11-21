@@ -1,4 +1,4 @@
-//! 帧层：10 字节帧头与 flags 位。
+//! 帧层：10 字节帧头、flags 位、流式解码与帧归属校验。
 //!
 //! ```text
 //! 0        1        2                6                10
@@ -12,9 +12,10 @@
 //! - `bit1=1`（TCP/KCP 业务帧）：`payload_len = 12(nonce) + ciphertext + 16(tag)`；
 //! - `bit1=0`（握手帧 / QUIC 业务帧）：`payload_len` 就是明文 payload 长度。
 //!
-//! 帧头本身不判断 `bit1` 是否合法——这取决于传输，由会话层校验。
+//! 帧头本身只校验自身不变量；`flags.bit1` 是否与传输匹配由
+//! [`FrameHeader::validate_semantics`] 在会话层校验。
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::{Error, Result};
 
@@ -36,6 +37,8 @@ pub mod flags {
     pub const RESERVED: u8 = 0b1110_0100;
     /// 当前已定义的位。
     pub const ALLOWED: u8 = !RESERVED;
+    /// 数据报分片位。
+    pub const DATAGRAM_BITS: u8 = DATAGRAM_FIRST | DATAGRAM_LAST;
 }
 
 /// 帧类型。
@@ -74,11 +77,13 @@ pub enum FrameType {
     Datagram = 0x0F,
     /// 数据连接认领。
     Attach = 0x10,
+    /// 握手失败诊断。
+    HandshakeError = 0x11,
 }
 
 impl FrameType {
     /// 全部已定义类型，按线上值排序。
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Hello,
         Self::HelloAck,
         Self::Auth,
@@ -95,6 +100,7 @@ impl FrameType {
         Self::RegisterAck,
         Self::Datagram,
         Self::Attach,
+        Self::HandshakeError,
     ];
 
     /// 从线上字节解析帧类型。
@@ -116,6 +122,7 @@ impl FrameType {
             0x0E => Some(Self::RegisterAck),
             0x0F => Some(Self::Datagram),
             0x10 => Some(Self::Attach),
+            0x11 => Some(Self::HandshakeError),
             _ => None,
         }
     }
@@ -123,6 +130,19 @@ impl FrameType {
     /// 线上字节值。
     pub const fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// 是否为握手四帧之一。
+    pub const fn is_handshake(self) -> bool {
+        matches!(
+            self,
+            Self::Hello | Self::HelloAck | Self::Auth | Self::AuthAck
+        )
+    }
+
+    /// 是否为握手阶段允许的帧（含诊断）。
+    pub const fn is_handshake_phase(self) -> bool {
+        self.is_handshake() || matches!(self, Self::HandshakeError)
     }
 
     /// 是否为会话级帧（必须 `stream_id=0`）。
@@ -139,6 +159,7 @@ impl FrameType {
                 | Self::Register
                 | Self::RegisterAck
                 | Self::Attach
+                | Self::HandshakeError
         )
     }
 
@@ -149,6 +170,38 @@ impl FrameType {
     pub const fn allows_zero_stream_id(self) -> bool {
         self.is_session() || matches!(self, Self::WindowUpdate)
     }
+
+    /// 是否允许携带压缩位。
+    pub const fn allows_compression(self) -> bool {
+        !self.is_handshake_phase()
+    }
+}
+
+/// 传输类型，决定业务帧是否启用应用层 AEAD。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Transport {
+    /// TCP。
+    Tcp,
+    /// KCP。
+    Kcp,
+    /// QUIC。
+    Quic,
+}
+
+impl Transport {
+    /// 是否使用应用层 AEAD。
+    pub const fn uses_app_aead(self) -> bool {
+        matches!(self, Self::Tcp | Self::Kcp)
+    }
+}
+
+/// 当前协议阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// `AuthAck` 之前。
+    Handshake,
+    /// `AuthAck` 之后。
+    Established,
 }
 
 /// 已校验的帧头。
@@ -205,6 +258,16 @@ impl FrameHeader {
         self.flags & flags::COMPRESSED != 0
     }
 
+    /// 是否为数据报首片。
+    pub const fn is_datagram_first(&self) -> bool {
+        self.flags & flags::DATAGRAM_FIRST != 0
+    }
+
+    /// 是否为数据报末片。
+    pub const fn is_datagram_last(&self) -> bool {
+        self.flags & flags::DATAGRAM_LAST != 0
+    }
+
     /// 追加编码到 `dst`，不分配新缓冲区。
     pub fn encode(&self, dst: &mut BytesMut) {
         dst.reserve(HEADER_LEN);
@@ -212,6 +275,16 @@ impl FrameHeader {
         dst.put_u8(self.flags);
         dst.put_u32(self.stream_id);
         dst.put_u32(self.payload_len);
+    }
+
+    /// 编码为固定 10 字节数组（AEAD 的 AAD）。
+    pub fn to_bytes(self) -> [u8; HEADER_LEN] {
+        let mut out = [0u8; HEADER_LEN];
+        out[0] = self.frame_type.as_u8();
+        out[1] = self.flags;
+        out[2..6].copy_from_slice(&self.stream_id.to_be_bytes());
+        out[6..10].copy_from_slice(&self.payload_len.to_be_bytes());
+        out
     }
 
     /// 从字节解码帧头。
@@ -240,6 +313,63 @@ impl FrameHeader {
             stream_id,
             payload_len,
         })
+    }
+
+    /// 校验 flags 与当前阶段 / 传输是否匹配。
+    ///
+    /// 压缩位是否已协商由会话层在调用本函数后再检查 `zstd` 能力。
+    pub fn validate_semantics(&self, transport: Transport, phase: Phase) -> Result<()> {
+        let datagram_bits = self.flags & flags::DATAGRAM_BITS;
+        if datagram_bits != 0 && self.frame_type != FrameType::Datagram {
+            return Err(Error::InvalidFrameFlags {
+                frame_type: self.frame_type,
+                flags: self.flags,
+                reason: "只有 Datagram 允许首/末片位",
+            });
+        }
+
+        match phase {
+            Phase::Handshake => {
+                if !self.frame_type.is_handshake_phase() {
+                    return Err(Error::FrameNotAllowed(self.frame_type));
+                }
+                if self.is_compressed() {
+                    return Err(Error::InvalidFrameFlags {
+                        frame_type: self.frame_type,
+                        flags: self.flags,
+                        reason: "握手帧禁止压缩",
+                    });
+                }
+                if self.is_aead() {
+                    return Err(Error::InvalidFrameFlags {
+                        frame_type: self.frame_type,
+                        flags: self.flags,
+                        reason: "握手帧禁止应用层 AEAD",
+                    });
+                }
+            }
+            Phase::Established => {
+                if self.frame_type.is_handshake_phase() {
+                    return Err(Error::FrameNotAllowed(self.frame_type));
+                }
+                if !self.frame_type.allows_compression() && self.is_compressed() {
+                    return Err(Error::InvalidFrameFlags {
+                        frame_type: self.frame_type,
+                        flags: self.flags,
+                        reason: "该帧禁止压缩",
+                    });
+                }
+                if self.is_aead() != transport.uses_app_aead() {
+                    return Err(Error::InvalidFrameFlags {
+                        frame_type: self.frame_type,
+                        flags: self.flags,
+                        reason: "应用层 AEAD 与传输不匹配",
+                    });
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -270,6 +400,114 @@ fn validate_stream_id(frame_type: FrameType, stream_id: u32) -> Result<()> {
     Ok(())
 }
 
+/// 一个完整帧：已校验帧头 + payload。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    header: FrameHeader,
+    payload: Bytes,
+}
+
+impl Frame {
+    /// 构造帧并校验 `payload_len` 一致。
+    pub fn new(header: FrameHeader, payload: Bytes) -> Result<Self> {
+        if usize::try_from(header.payload_len()) != Ok(payload.len()) {
+            return Err(Error::PayloadLengthMismatch {
+                declared: header.payload_len(),
+                actual: payload.len(),
+            });
+        }
+        Ok(Self { header, payload })
+    }
+
+    /// 帧头。
+    pub const fn header(&self) -> FrameHeader {
+        self.header
+    }
+
+    /// 帧类型。
+    pub const fn frame_type(&self) -> FrameType {
+        self.header.frame_type()
+    }
+
+    /// 流 ID。
+    pub const fn stream_id(&self) -> u32 {
+        self.header.stream_id()
+    }
+
+    /// payload。
+    pub fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    /// 取出 payload。
+    pub fn into_payload(self) -> Bytes {
+        self.payload
+    }
+
+    /// 编码为完整帧字节。
+    pub fn encode(&self) -> BytesMut {
+        let mut out = BytesMut::with_capacity(HEADER_LEN + self.payload.len());
+        self.header.encode(&mut out);
+        out.extend_from_slice(&self.payload);
+        out
+    }
+}
+
+/// 流式帧解码器。
+///
+/// 调用方把套接字读到的字节 `push` 进来，再反复调用 [`Self::next`]。
+/// `max_payload` 由当前阶段决定，必须在分配 payload 缓冲前检查。
+#[derive(Debug, Default)]
+pub struct FrameDecoder {
+    buf: BytesMut,
+}
+
+impl FrameDecoder {
+    /// 新建空解码器。
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::new(),
+        }
+    }
+
+    /// 追加收到的字节。
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// 当前缓存的未消费字节数。
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// 取出下一个完整帧；数据不足时返回 `None`。
+    pub fn next(&mut self, max_payload: u32) -> Result<Option<Frame>> {
+        if self.buf.len() < HEADER_LEN {
+            return Ok(None);
+        }
+
+        let header = FrameHeader::decode(&self.buf[..HEADER_LEN])?;
+        if header.payload_len() > max_payload {
+            return Err(Error::FrameTooLarge {
+                len: header.payload_len(),
+                max: max_payload,
+            });
+        }
+
+        let total = HEADER_LEN + header.payload_len() as usize;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+
+        let mut raw = self.buf.split_to(total);
+        let _ = raw.split_to(HEADER_LEN);
+        Ok(Some(Frame {
+            header,
+            payload: raw.freeze(),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,7 +526,9 @@ mod tests {
             assert_eq!(FrameType::from_u8(frame_type.as_u8()), Some(frame_type));
         }
         assert_eq!(FrameType::from_u8(0x00), None);
-        assert_eq!(FrameType::from_u8(0x11), None);
+        assert_eq!(FrameType::from_u8(0x12), None);
+        assert!(FrameType::HandshakeError.is_handshake_phase());
+        assert_eq!(FrameType::HandshakeError.as_u8(), 0x11);
     }
 
     #[test]
@@ -305,6 +545,7 @@ mod tests {
             let mut buf = BytesMut::new();
             header.encode(&mut buf);
             assert_eq!(buf.len(), HEADER_LEN);
+            assert_eq!(&buf[..], &header.to_bytes());
 
             let decoded = FrameHeader::decode(&buf).expect("应能解码");
             assert_eq!(decoded, header);
@@ -412,5 +653,112 @@ mod tests {
         header.encode(&mut buf);
         buf.extend_from_slice(b"abc");
         assert_eq!(FrameHeader::decode(&buf).expect("应能解码"), header);
+    }
+
+    #[test]
+    fn decoder_waits_for_full_frame() {
+        let header = FrameHeader::new(FrameType::Data, 0, 1, 5).expect("合法帧头");
+        let mut wire = header.to_bytes().to_vec();
+        wire.extend_from_slice(b"hello");
+
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&wire[..4]);
+        assert_eq!(decoder.next(1024).expect("尚无帧"), None);
+
+        decoder.push(&wire[4..12]);
+        assert_eq!(decoder.next(1024).expect("尚无帧"), None);
+
+        decoder.push(&wire[12..]);
+        let frame = decoder.next(1024).expect("应能解码").expect("完整帧");
+        assert_eq!(frame.payload(), b"hello");
+        assert_eq!(decoder.buffered(), 0);
+        assert_eq!(decoder.next(1024).expect("无更多帧"), None);
+    }
+
+    #[test]
+    fn decoder_rejects_oversize_payload() {
+        let header = FrameHeader::new(FrameType::Data, 0, 1, 2048).expect("合法帧头");
+        let mut decoder = FrameDecoder::new();
+        decoder.push(&header.to_bytes());
+        assert_eq!(
+            decoder.next(1024),
+            Err(Error::FrameTooLarge {
+                len: 2048,
+                max: 1024
+            })
+        );
+    }
+
+    #[test]
+    fn frame_payload_length_must_match() {
+        let header = FrameHeader::new(FrameType::Data, 0, 1, 5).expect("合法帧头");
+        assert_eq!(
+            Frame::new(header, Bytes::from_static(b"hey")),
+            Err(Error::PayloadLengthMismatch {
+                declared: 5,
+                actual: 3
+            })
+        );
+    }
+
+    #[test]
+    fn semantic_matrix() {
+        let handshake = FrameHeader::new(FrameType::Hello, 0, 0, 0).expect("握手帧");
+        handshake
+            .validate_semantics(Transport::Tcp, Phase::Handshake)
+            .expect("握手帧合法");
+        assert!(
+            handshake
+                .validate_semantics(Transport::Tcp, Phase::Established)
+                .is_err()
+        );
+
+        let encrypted = FrameHeader::new(FrameType::Data, flags::AEAD, 1, 0).expect("数据帧");
+        encrypted
+            .validate_semantics(Transport::Tcp, Phase::Established)
+            .expect("TCP 数据帧必须 AEAD");
+        assert!(
+            encrypted
+                .validate_semantics(Transport::Quic, Phase::Established)
+                .is_err()
+        );
+
+        let plain = FrameHeader::new(FrameType::Data, 0, 1, 0).expect("数据帧");
+        plain
+            .validate_semantics(Transport::Quic, Phase::Established)
+            .expect("QUIC 数据帧不得 AEAD");
+        assert!(
+            plain
+                .validate_semantics(Transport::Tcp, Phase::Established)
+                .is_err()
+        );
+
+        let compressed_hello =
+            FrameHeader::new(FrameType::Hello, flags::COMPRESSED, 0, 0).expect("帧头");
+        assert!(
+            compressed_hello
+                .validate_semantics(Transport::Tcp, Phase::Handshake)
+                .is_err()
+        );
+
+        let datagram = FrameHeader::new(
+            FrameType::Datagram,
+            flags::DATAGRAM_FIRST | flags::DATAGRAM_LAST | flags::AEAD,
+            1,
+            0,
+        )
+        .expect("数据报帧");
+        datagram
+            .validate_semantics(Transport::Tcp, Phase::Established)
+            .expect("数据报帧合法");
+
+        let bad_datagram_bits =
+            FrameHeader::new(FrameType::Data, flags::DATAGRAM_FIRST | flags::AEAD, 1, 0)
+                .expect("帧头");
+        assert!(
+            bad_datagram_bits
+                .validate_semantics(Transport::Tcp, Phase::Established)
+                .is_err()
+        );
     }
 }
