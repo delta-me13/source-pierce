@@ -1,19 +1,121 @@
 //! 流控窗口与流生命周期。
 //!
-//! 数值来自 ADR-0013：流初始窗口 256 KiB、连接窗口 8 MiB；流窗口上限 4 MiB、
-//! 连接上限 64 MiB。UDP 不消耗连接窗口信用。
+//! 默认值来自 ADR-0013：流初始窗口 256 KiB、连接窗口 8 MiB、每客户端本地准入
+//! 32 MiB；流窗口上限 4 MiB、连接上限 64 MiB。UDP 不消耗连接窗口信用。
 
+use crate::crypto::{MAX_MAX_FRAME, MIN_MAX_FRAME};
 use crate::wire::Status;
 use crate::{Error, Result};
 
-/// 流初始窗口。
+/// 流初始窗口默认值。
 pub const STREAM_WINDOW: u32 = 256 * 1024;
-/// 连接初始窗口。
+/// 连接初始窗口默认值。
 pub const CONNECTION_WINDOW: u32 = 8 * 1024 * 1024;
+/// 每客户端本地准入默认值。
+pub const DEFAULT_BUFFER_BYTES: u32 = 32 * 1024 * 1024;
+/// 流窗口下限。
+pub const MIN_STREAM_WINDOW: u32 = 64 * 1024;
 /// 流窗口上限。
 pub const MAX_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+/// 连接窗口下限。
+pub const MIN_CONNECTION_WINDOW: u32 = 256 * 1024;
 /// 连接窗口上限。
 pub const MAX_CONNECTION_WINDOW: u32 = 64 * 1024 * 1024;
+/// 每客户端本地准入下限。
+pub const MIN_BUFFER_BYTES: u32 = 1024 * 1024;
+/// 每客户端本地准入上限。
+pub const MAX_BUFFER_BYTES: u32 = 1024 * 1024 * 1024;
+
+/// 握手协商的三层容量。
+///
+/// `buffer_bytes` 是本地准入上限，不是线上窗口；它仍然参与协商，以便两端对
+/// “最多可排队多少字节”有共同上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlowLimits {
+    /// 业务帧上限。
+    pub max_frame: u32,
+    /// 每流初始接收窗口。
+    pub stream_window: u32,
+    /// 每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 每客户端本地准入上限。
+    pub buffer_bytes: u32,
+}
+
+impl FlowLimits {
+    /// 按默认值构造（不校验）。
+    pub const fn defaults(max_frame: u32) -> Self {
+        Self {
+            max_frame,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
+            buffer_bytes: DEFAULT_BUFFER_BYTES,
+        }
+    }
+
+    /// 校验范围与 `max_frame ≤ stream ≤ connection ≤ buffer`。
+    pub fn validate(&self) -> Result<()> {
+        if !(MIN_MAX_FRAME..=MAX_MAX_FRAME).contains(&self.max_frame) {
+            return Err(Error::Malformed("max_frame 必须在 1 KiB–64 KiB"));
+        }
+        if !(MIN_STREAM_WINDOW..=MAX_STREAM_WINDOW).contains(&self.stream_window) {
+            return Err(Error::Malformed("stream_window 必须在 64 KiB–4 MiB"));
+        }
+        if !(MIN_CONNECTION_WINDOW..=MAX_CONNECTION_WINDOW).contains(&self.connection_window) {
+            return Err(Error::Malformed(
+                "connection_window 必须在 256 KiB–64 MiB",
+            ));
+        }
+        if !(MIN_BUFFER_BYTES..=MAX_BUFFER_BYTES).contains(&self.buffer_bytes) {
+            return Err(Error::Malformed("buffer_bytes 必须在 1 MiB–1 GiB"));
+        }
+        if self.stream_window < self.max_frame {
+            return Err(Error::Malformed("stream_window 必须大于等于 max_frame"));
+        }
+        if self.connection_window < self.stream_window {
+            return Err(Error::Malformed(
+                "connection_window 必须大于等于 stream_window",
+            ));
+        }
+        if self.buffer_bytes < self.connection_window {
+            return Err(Error::Malformed(
+                "buffer_bytes 必须大于等于 connection_window",
+            ));
+        }
+        Ok(())
+    }
+
+    /// 构造并校验。
+    pub fn new(
+        max_frame: u32,
+        stream_window: u32,
+        connection_window: u32,
+        buffer_bytes: u32,
+    ) -> Result<Self> {
+        let limits = Self {
+            max_frame,
+            stream_window,
+            connection_window,
+            buffer_bytes,
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+
+    /// 取双方逐项较小值；逐项合法但组合不合法时返回 `UnsupportedLimits`。
+    pub fn negotiate(client: Self, server: Self) -> Result<Self> {
+        let effective = Self {
+            max_frame: client.max_frame.min(server.max_frame),
+            stream_window: client.stream_window.min(server.stream_window),
+            connection_window: client.connection_window.min(server.connection_window),
+            buffer_bytes: client.buffer_bytes.min(server.buffer_bytes),
+        };
+        effective
+            .validate()
+            .map_err(|_| Error::UnsupportedLimits("双方容量下限无法同时满足"))?;
+        Ok(effective)
+    }
+}
 
 /// 一个窗口计数器。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +327,27 @@ pub fn decode_window_update(payload: &[u8]) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_limits_validate_and_negotiate() {
+        let client = FlowLimits::new(16 * 1024, 256 * 1024, 8 * 1024 * 1024, 32 * 1024 * 1024)
+            .expect("客户端默认值");
+        let server = FlowLimits::new(16 * 1024, 128 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024)
+            .expect("服务端较小值");
+        assert_eq!(
+            FlowLimits::negotiate(client, server).expect("可协商"),
+            FlowLimits {
+                max_frame: 16 * 1024,
+                stream_window: 128 * 1024,
+                connection_window: 4 * 1024 * 1024,
+                buffer_bytes: 16 * 1024 * 1024,
+            }
+        );
+
+        assert!(FlowLimits::new(64 * 1024, 32 * 1024, 4 * 1024 * 1024, 8 * 1024 * 1024).is_err());
+        assert!(FlowLimits::new(16 * 1024, 256 * 1024, 128 * 1024, 8 * 1024 * 1024).is_err());
+        assert!(FlowLimits::new(16 * 1024, 256 * 1024, 8 * 1024 * 1024, 4 * 1024 * 1024).is_err());
+    }
 
     #[test]
     fn window_consumes_and_grants() {

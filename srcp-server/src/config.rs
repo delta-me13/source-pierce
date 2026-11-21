@@ -12,7 +12,10 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use ring::rand::SystemRandom;
 use serde::Deserialize;
-use srcp_core::crypto::{IdentityKey, PublicKey, TokenSecret, hex_lower};
+use srcp_core::crypto::{IdentityKey, MAX_MAX_FRAME, PublicKey, TokenSecret, hex_lower};
+use srcp_core::flow::{
+    CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW,
+};
 use srcp_core::session::validate_identifier;
 use srcp_core::wire::Proto;
 
@@ -33,6 +36,24 @@ struct RawServer {
     tunnel: Vec<RawTunnel>,
     #[serde(default)]
     pool: RawPool,
+    #[serde(default = "default_stream_window")]
+    stream_window_bytes: u32,
+    #[serde(default = "default_connection_window")]
+    connection_window_bytes: u32,
+    #[serde(default = "default_buffer_bytes")]
+    max_client_buffer_bytes: u32,
+}
+
+fn default_stream_window() -> u32 {
+    STREAM_WINDOW
+}
+
+fn default_connection_window() -> u32 {
+    CONNECTION_WINDOW
+}
+
+fn default_buffer_bytes() -> u32 {
+    DEFAULT_BUFFER_BYTES
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +202,12 @@ pub struct Config {
     pub tunnels: Vec<Tunnel>,
     /// 每客户端数据连接上限。
     pub max_data_connections_per_client: u16,
+    /// 每流初始接收窗口。
+    pub stream_window: u32,
+    /// 每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 每客户端本地准入上限。
+    pub max_client_buffer_bytes: u32,
 }
 
 impl std::fmt::Debug for Config {
@@ -220,6 +247,14 @@ impl Config {
             .public_listen
             .parse()
             .with_context(|| format!("server.public_listen 不是 IP：{}", raw.public_listen))?;
+
+        FlowLimits::new(
+            MAX_MAX_FRAME,
+            raw.stream_window_bytes,
+            raw.connection_window_bytes,
+            raw.max_client_buffer_bytes,
+        )
+        .context("server 三层容量配置非法")?;
 
         let rng = SystemRandom::new();
         let mut identities = Vec::with_capacity(raw.identity.len());
@@ -389,6 +424,9 @@ impl Config {
             tokens,
             tunnels,
             max_data_connections_per_client: raw.pool.max_data_connections_per_client,
+            stream_window: raw.stream_window_bytes,
+            connection_window: raw.connection_window_bytes,
+            max_client_buffer_bytes: raw.max_client_buffer_bytes,
         })
     }
 

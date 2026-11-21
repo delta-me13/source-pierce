@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use serde::Deserialize;
 use srcp_core::crypto::{PublicKey, TokenSecret};
+use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW};
 use srcp_core::session::validate_identifier;
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +27,12 @@ struct RawClient {
     data_connections: Option<toml::Value>,
     #[serde(default = "default_max_frame")]
     max_frame: u32,
+    #[serde(default = "default_stream_window")]
+    stream_window_bytes: u32,
+    #[serde(default = "default_connection_window")]
+    connection_window_bytes: u32,
+    #[serde(default = "default_buffer_bytes")]
+    max_buffer_bytes: u32,
     #[serde(default = "default_true")]
     zstd: bool,
     #[serde(default)]
@@ -34,6 +41,18 @@ struct RawClient {
 
 fn default_max_frame() -> u32 {
     16 * 1024
+}
+
+fn default_stream_window() -> u32 {
+    STREAM_WINDOW
+}
+
+fn default_connection_window() -> u32 {
+    CONNECTION_WINDOW
+}
+
+fn default_buffer_bytes() -> u32 {
+    DEFAULT_BUFFER_BYTES
 }
 
 fn default_true() -> bool {
@@ -77,6 +96,12 @@ pub struct Config {
     pub data_connections: u16,
     /// 业务帧上限。
     pub max_frame: u32,
+    /// 每流初始接收窗口。
+    pub stream_window: u32,
+    /// 每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 每客户端本地准入上限。
+    pub max_buffer_bytes: u32,
     /// 是否启用 zstd。
     pub zstd: bool,
 }
@@ -165,6 +190,13 @@ impl Config {
         if !(1024..=64 * 1024).contains(&raw.max_frame) {
             bail!("client.max_frame 必须在 1 KiB–64 KiB");
         }
+        FlowLimits::new(
+            raw.max_frame,
+            raw.stream_window_bytes,
+            raw.connection_window_bytes,
+            raw.max_buffer_bytes,
+        )
+        .context("client 三层容量配置非法")?;
 
         Ok(Self {
             server,
@@ -173,6 +205,9 @@ impl Config {
             tunnels,
             data_connections,
             max_frame: raw.max_frame,
+            stream_window: raw.stream_window_bytes,
+            connection_window: raw.connection_window_bytes,
+            max_buffer_bytes: raw.max_buffer_bytes,
             zstd: raw.zstd,
         })
     }

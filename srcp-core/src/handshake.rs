@@ -10,6 +10,7 @@ use crate::crypto::{
     AeadAlgorithm, EphemeralKey, IdentityKey, PublicKey, SessionKeys, TokenSecret, auth_key,
     derive_session_keys, handshake_transcript_hash, hmac_sha256, verify_hmac_sha256,
 };
+use crate::flow::FlowLimits;
 use crate::frame::{Frame, FrameHeader, FrameType, Phase, Transport};
 use crate::wire::{Caps, Reader, Status, Writer};
 use crate::{Error, Result};
@@ -63,6 +64,12 @@ pub struct Hello {
     pub suites: Vec<AeadAlgorithm>,
     /// 客户端业务帧上限。
     pub max_frame: u32,
+    /// 每流初始接收窗口。
+    pub stream_window: u32,
+    /// 每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 每客户端本地准入上限。
+    pub buffer_bytes: u32,
 }
 
 impl Hello {
@@ -90,6 +97,9 @@ impl Hello {
             out.put_u16(suite.suite_id());
         }
         out.put_u32(self.max_frame);
+        out.put_u32(self.stream_window);
+        out.put_u32(self.connection_window);
+        out.put_u32(self.buffer_bytes);
         Ok(out.into_vec())
     }
 
@@ -122,6 +132,9 @@ impl Hello {
             }
         }
         let max_frame = input.u32()?;
+        let stream_window = input.u32()?;
+        let connection_window = input.u32()?;
+        let buffer_bytes = input.u32()?;
         input.finish()?;
 
         Ok(Self {
@@ -134,6 +147,9 @@ impl Hello {
             ecdh_pk,
             suites,
             max_frame,
+            stream_window,
+            connection_window,
+            buffer_bytes,
         })
     }
 }
@@ -157,6 +173,12 @@ pub struct HelloAck {
     pub suite: AeadAlgorithm,
     /// 协商后的业务帧上限。
     pub max_frame: u32,
+    /// 协商后的每流初始接收窗口。
+    pub stream_window: u32,
+    /// 协商后的每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 协商后的每客户端本地准入上限。
+    pub buffer_bytes: u32,
     /// 服务端签名。
     pub sig_s: [u8; 64],
 }
@@ -179,6 +201,9 @@ impl HelloAck {
         }
         out.put_u16(self.suite.suite_id());
         out.put_u32(self.max_frame);
+        out.put_u32(self.stream_window);
+        out.put_u32(self.connection_window);
+        out.put_u32(self.buffer_bytes);
         Ok(out.into_vec())
     }
 
@@ -216,6 +241,9 @@ impl HelloAck {
         let suite_id = input.u16()?;
         let suite = AeadAlgorithm::from_suite_id(suite_id).ok_or(Error::NoCommonSuite)?;
         let max_frame = input.u32()?;
+        let stream_window = input.u32()?;
+        let connection_window = input.u32()?;
+        let buffer_bytes = input.u32()?;
         input.finish()?;
 
         let sig_s: [u8; 64] = sig.try_into().expect("已校验为 64 字节");
@@ -228,6 +256,9 @@ impl HelloAck {
             ecdh_pk,
             suite,
             max_frame,
+            stream_window,
+            connection_window,
+            buffer_bytes,
             sig_s,
         })
     }
@@ -325,7 +356,9 @@ impl HandshakeError {
             Error::UnsupportedVersion { .. } => Status::BadVersion,
             Error::BadMac => Status::BadMac,
             Error::NoCommonSuite => Status::NoSuite,
-            Error::UnsupportedCaps { .. } => Status::UnsupportedCaps,
+            Error::UnsupportedCaps { .. } | Error::UnsupportedLimits(_) => {
+                Status::UnsupportedCaps
+            }
             Error::UnknownIdentity | Error::UnknownToken | Error::IdentityMismatch => {
                 Status::Unauthorized
             }
@@ -434,13 +467,6 @@ fn truncate_utf8(value: &str, max: usize) -> String {
     value[..end].to_owned()
 }
 
-fn validate_max_frame(max_frame: u32) -> Result<u32> {
-    if !(crate::crypto::MIN_MAX_FRAME..=crate::crypto::MAX_MAX_FRAME).contains(&max_frame) {
-        return Err(Error::Malformed("max_frame 必须在 1 KiB–64 KiB"));
-    }
-    Ok(max_frame)
-}
-
 fn validate_caps(hello: &Hello, config: &ServerConfig) -> Result<Caps> {
     if !hello.required_caps.is_subset(hello.caps) {
         return Err(Error::UnsupportedCaps {
@@ -512,6 +538,12 @@ pub struct ClientConfig {
     pub suites: Vec<AeadAlgorithm>,
     /// 客户端业务帧上限。
     pub max_frame: u32,
+    /// 客户端每流初始接收窗口。
+    pub stream_window: u32,
+    /// 客户端每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 客户端每客户端本地准入上限。
+    pub buffer_bytes: u32,
 }
 
 impl std::fmt::Debug for ClientConfig {
@@ -524,6 +556,9 @@ impl std::fmt::Debug for ClientConfig {
             .field("required_caps", &self.required_caps)
             .field("suites", &self.suites)
             .field("max_frame", &self.max_frame)
+            .field("stream_window", &self.stream_window)
+            .field("connection_window", &self.connection_window)
+            .field("buffer_bytes", &self.buffer_bytes)
             .finish()
     }
 }
@@ -536,6 +571,12 @@ pub struct ClientEstablished {
     pub caps: Caps,
     /// 协商业务帧上限。
     pub max_frame: u32,
+    /// 协商后的每流初始接收窗口。
+    pub stream_window: u32,
+    /// 协商后的每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 协商后的每客户端本地准入上限。
+    pub buffer_bytes: u32,
     /// 服务端 nonce。
     pub server_nonce: [u8; 32],
     /// TCP/KCP 会话密钥；QUIC 为 `None`。
@@ -558,7 +599,7 @@ pub struct ClientHandshake {
     hello_payload: Vec<u8>,
     ack_payload: Option<Vec<u8>>,
     negotiated: Option<Caps>,
-    negotiated_max_frame: Option<u32>,
+    negotiated_limits: Option<FlowLimits>,
     ephemeral: Option<EphemeralKey>,
     suite: Option<AeadAlgorithm>,
     server_nonce: Option<[u8; 32]>,
@@ -583,7 +624,12 @@ impl ClientHandshake {
         if config.suites.is_empty() {
             return Err(Error::NoCommonSuite);
         }
-        validate_max_frame(config.max_frame)?;
+        FlowLimits::new(
+            config.max_frame,
+            config.stream_window,
+            config.connection_window,
+            config.buffer_bytes,
+        )?;
         if !config.required_caps.is_subset(config.caps) {
             return Err(Error::Malformed("本地 required_caps 不是 caps 的子集"));
         }
@@ -594,7 +640,7 @@ impl ClientHandshake {
             hello_payload: Vec::new(),
             ack_payload: None,
             negotiated: None,
-            negotiated_max_frame: None,
+            negotiated_limits: None,
             ephemeral: None,
             suite: None,
             server_nonce: None,
@@ -632,6 +678,9 @@ impl ClientHandshake {
             ecdh_pk,
             suites: self.config.suites.clone(),
             max_frame: self.config.max_frame,
+            stream_window: self.config.stream_window,
+            connection_window: self.config.connection_window,
+            buffer_bytes: self.config.buffer_bytes,
         };
         let payload = hello.encode()?;
         if payload.len() > MAX_HANDSHAKE_PAYLOAD {
@@ -680,10 +729,19 @@ impl ClientHandshake {
         if !self.config.suites.contains(&ack.suite) {
             return Err(Error::NoCommonSuite);
         }
-        if ack.max_frame > hello.max_frame {
-            return Err(Error::Malformed("HelloAck.max_frame 超过客户端上限"));
+        if ack.max_frame > hello.max_frame
+            || ack.stream_window > hello.stream_window
+            || ack.connection_window > hello.connection_window
+            || ack.buffer_bytes > hello.buffer_bytes
+        {
+            return Err(Error::Malformed("HelloAck 容量字段超过客户端上限"));
         }
-        validate_max_frame(ack.max_frame)?;
+        let limits = FlowLimits::new(
+            ack.max_frame,
+            ack.stream_window,
+            ack.connection_window,
+            ack.buffer_bytes,
+        )?;
         validate_ecdh(self.config.transport, ack.ecdh_pk)?;
         let negotiated = validate_caps_client(hello, &ack)?;
 
@@ -726,7 +784,7 @@ impl ClientHandshake {
         self.session_keys = session_keys;
         self.ack_payload = Some(frame.payload().to_vec());
         self.negotiated = Some(negotiated);
-        self.negotiated_max_frame = Some(ack.max_frame);
+        self.negotiated_limits = Some(limits);
         self.state = ClientState::WaitAuthAck;
         Ok(auth_frame)
     }
@@ -762,10 +820,14 @@ impl ClientHandshake {
         verify_hmac_sha256(k_auth, &[LABEL_ACK, &th3], &ack.mac_s2)?;
 
         self.state = ClientState::Done;
+        let limits = self.negotiated_limits.expect("已保存容量");
         Ok(ClientEstablished {
             suite: self.suite.expect("已保存套件"),
             caps: self.negotiated.expect("已保存协商结果"),
-            max_frame: self.negotiated_max_frame.expect("已保存 max_frame"),
+            max_frame: limits.max_frame,
+            stream_window: limits.stream_window,
+            connection_window: limits.connection_window,
+            buffer_bytes: limits.buffer_bytes,
             server_nonce: self.server_nonce.expect("已保存 server_nonce"),
             session_keys: self.session_keys.take(),
         })
@@ -805,6 +867,12 @@ pub struct ServerConfig {
     pub suites: Vec<AeadAlgorithm>,
     /// 服务端业务帧上限。
     pub max_frame: u32,
+    /// 服务端每流初始接收窗口。
+    pub stream_window: u32,
+    /// 服务端每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 服务端每客户端本地准入上限。
+    pub buffer_bytes: u32,
 }
 
 /// 服务端握手完成后的结果。
@@ -815,6 +883,12 @@ pub struct ServerEstablished {
     pub caps: Caps,
     /// 协商业务帧上限。
     pub max_frame: u32,
+    /// 协商后的每流初始接收窗口。
+    pub stream_window: u32,
+    /// 协商后的每数据连接初始接收窗口。
+    pub connection_window: u32,
+    /// 协商后的每客户端本地准入上限。
+    pub buffer_bytes: u32,
     /// 客户端 nonce。
     pub client_nonce: [u8; 32],
     /// TCP/KCP 会话密钥；QUIC 为 `None`。
@@ -837,7 +911,7 @@ pub struct ServerHandshake {
     sig_s: [u8; 64],
     suite: AeadAlgorithm,
     caps: Caps,
-    max_frame: u32,
+    limits: FlowLimits,
     client_nonce: [u8; 32],
     server_nonce: [u8; 32],
     k_auth: [u8; 32],
@@ -860,7 +934,12 @@ impl ServerHandshake {
         if config.suites.is_empty() {
             return Err(Error::NoCommonSuite);
         }
-        validate_max_frame(config.max_frame)?;
+        FlowLimits::new(
+            config.max_frame,
+            config.stream_window,
+            config.connection_window,
+            config.buffer_bytes,
+        )?;
         if !config.required_caps.is_subset(config.caps) {
             return Err(Error::Malformed("本地 required_caps 不是 caps 的子集"));
         }
@@ -872,7 +951,7 @@ impl ServerHandshake {
             sig_s: [0u8; 64],
             suite: AeadAlgorithm::preferred(),
             caps: Caps::NONE,
-            max_frame: crate::crypto::DEFAULT_MAX_FRAME,
+            limits: FlowLimits::defaults(crate::crypto::DEFAULT_MAX_FRAME),
             client_nonce: [0u8; 32],
             server_nonce: [0u8; 32],
             k_auth: [0u8; 32],
@@ -917,7 +996,19 @@ impl ServerHandshake {
             return Err(Error::UnknownToken);
         }
         validate_ecdh(self.config.transport, hello.ecdh_pk)?;
-        validate_max_frame(hello.max_frame)?;
+        let client_limits = FlowLimits::new(
+            hello.max_frame,
+            hello.stream_window,
+            hello.connection_window,
+            hello.buffer_bytes,
+        )?;
+        let server_limits = FlowLimits::new(
+            self.config.max_frame,
+            self.config.stream_window,
+            self.config.connection_window,
+            self.config.buffer_bytes,
+        )?;
+        let limits = FlowLimits::negotiate(client_limits, server_limits)?;
         let caps = validate_caps(&hello, &self.config)?;
         let suite = hello
             .suites
@@ -937,7 +1028,6 @@ impl ServerHandshake {
             (None, None)
         };
 
-        let max_frame = hello.max_frame.min(self.config.max_frame);
         let mut ack = HelloAck {
             version: PROTOCOL_VERSION,
             caps,
@@ -946,7 +1036,10 @@ impl ServerHandshake {
             server_nonce,
             ecdh_pk: server_ecdh_pk,
             suite,
-            max_frame,
+            max_frame: limits.max_frame,
+            stream_window: limits.stream_window,
+            connection_window: limits.connection_window,
+            buffer_bytes: limits.buffer_bytes,
             sig_s: [0u8; 64],
         };
         let body = ack.encode_body()?;
@@ -984,7 +1077,7 @@ impl ServerHandshake {
         self.sig_s = ack.sig_s;
         self.suite = suite;
         self.caps = caps;
-        self.max_frame = max_frame;
+        self.limits = limits;
         self.client_nonce = hello.client_nonce;
         self.server_nonce = server_nonce;
         self.k_auth = k_auth;
@@ -1027,7 +1120,10 @@ impl ServerHandshake {
             ServerEstablished {
                 suite: self.suite,
                 caps: self.caps,
-                max_frame: self.max_frame,
+                max_frame: self.limits.max_frame,
+                stream_window: self.limits.stream_window,
+                connection_window: self.limits.connection_window,
+                buffer_bytes: self.limits.buffer_bytes,
                 client_nonce: self.client_nonce,
                 session_keys: self.session_keys.take(),
             },
@@ -1076,6 +1172,9 @@ mod tests {
             required_caps: Caps::NONE,
             suites: vec![AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305],
             max_frame: 16 * 1024,
+            stream_window: crate::flow::STREAM_WINDOW,
+            connection_window: crate::flow::CONNECTION_WINDOW,
+            buffer_bytes: crate::flow::DEFAULT_BUFFER_BYTES,
         }
     }
 
@@ -1086,6 +1185,9 @@ mod tests {
             required_caps: Caps::NONE,
             suites: vec![AeadAlgorithm::Aes256Gcm],
             max_frame: 16 * 1024,
+            stream_window: crate::flow::STREAM_WINDOW,
+            connection_window: crate::flow::CONNECTION_WINDOW,
+            buffer_bytes: crate::flow::DEFAULT_BUFFER_BYTES,
         }
     }
 
@@ -1111,6 +1213,33 @@ mod tests {
         let server_keys = server_done.session_keys.expect("服务端密钥");
         assert_eq!(client_keys.c2s(), server_keys.c2s());
         assert_eq!(client_keys.s2c(), server_keys.s2c());
+    }
+
+    #[test]
+    fn capacity_limits_are_negotiated_to_min() {
+        let (identity, token, rng) = setup();
+        let mut client =
+            ClientHandshake::new(client_config(*identity.public(), &token)).expect("客户端");
+        let hello = client.start(&rng).expect("Hello");
+
+        let mut sc = server_config();
+        sc.stream_window = 128 * 1024;
+        sc.connection_window = 4 * 1024 * 1024;
+        sc.buffer_bytes = 16 * 1024 * 1024;
+        let mut server = ServerHandshake::new(sc).expect("服务端");
+        let ack = server
+            .accept(&hello, &identity, &token, &rng)
+            .expect("HelloAck");
+        let auth = client.on_hello_ack(&ack).expect("Auth");
+        let (auth_ack, server_done) = server.finish(&auth).expect("AuthAck");
+        let client_done = client.on_auth_ack(&auth_ack).expect("完成");
+
+        assert_eq!(client_done.stream_window, 128 * 1024);
+        assert_eq!(client_done.connection_window, 4 * 1024 * 1024);
+        assert_eq!(client_done.buffer_bytes, 16 * 1024 * 1024);
+        assert_eq!(server_done.stream_window, client_done.stream_window);
+        assert_eq!(server_done.connection_window, client_done.connection_window);
+        assert_eq!(server_done.buffer_bytes, client_done.buffer_bytes);
     }
 
     #[test]
@@ -1187,6 +1316,9 @@ mod tests {
             ecdh_pk: Some([4u8; 32]),
             suites: vec![AeadAlgorithm::Aes256Gcm],
             max_frame: 16 * 1024,
+            stream_window: 256 * 1024,
+            connection_window: 8 * 1024 * 1024,
+            buffer_bytes: 32 * 1024 * 1024,
         };
         let encoded = hello.encode().expect("编码");
         assert_eq!(Hello::decode(&encoded).expect("解码"), hello);

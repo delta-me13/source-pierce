@@ -498,6 +498,9 @@ async fn server_handshake(
         required_caps: Caps::NONE,
         suites: vec![AeadAlgorithm::preferred(), other_suite()],
         max_frame: MAX_FRAME,
+        stream_window: app.config.stream_window,
+        connection_window: app.config.connection_window,
+        buffer_bytes: app.config.max_client_buffer_bytes,
     })?;
     let rng = SystemRandom::new();
     let ack = handshake.accept(&hello_frame, &identity.key, &token.secret, &rng)?;

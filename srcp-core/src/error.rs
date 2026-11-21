@@ -136,6 +136,10 @@ pub enum Error {
         peer: u32,
     },
 
+    /// 双方各自合法的流控容量无法组成有效组合。
+    #[error("流控容量不兼容：{0}")]
+    UnsupportedLimits(&'static str),
+
     /// 客户端 / 服务端身份与 token 绑定不一致。
     #[error("身份与 token 绑定不一致")]
     IdentityMismatch,

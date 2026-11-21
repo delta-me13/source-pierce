@@ -102,6 +102,9 @@ async fn client_handshake(
         required_caps: Caps::NONE,
         suites: vec![AeadAlgorithm::preferred(), other_suite()],
         max_frame: config.max_frame,
+        stream_window: config.stream_window,
+        connection_window: config.connection_window,
+        buffer_bytes: config.max_buffer_bytes,
     })?;
     let rng = SystemRandom::new();
 
