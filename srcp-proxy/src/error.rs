@@ -8,6 +8,10 @@ pub enum Error {
     #[error("未知的 PROXY protocol 版本：{0}（可选 off / v1 / v2）")]
     UnknownVersion(String),
 
+    /// 版本为 `off`，没有可编解码的 PROXY 头。
+    #[error("PROXY protocol 未启用")]
+    Disabled,
+
     /// 数据不以对应版本的魔数开头。
     #[error("不是 PROXY protocol 头")]
     InvalidPrefix,
