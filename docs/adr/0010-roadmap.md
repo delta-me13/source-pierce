@@ -11,7 +11,7 @@
 | 阶段 | 内容 | 运行时侧重点 |
 |---|---|---|
 | **P0** | Tokio + TCP + 帧协议 + 服务端身份签名 + 每客户端 token + 临时 X25519 + 应用层 AEAD + zstd + `src_addr` 透传 + 单数据连接 | 全链路验证 |
-| **P1** | 数据连接池（固定 `N` / `auto`）+ 出口 PROXY header 注入（v1/v2 可配） | 连接池在客户端侧，PP 运行时无关 |
+| **P1** | 数据连接池（固定 `N` / `auto`）+ 三层容量协商（流/连接/本地准入）+ 出口 PROXY header 注入（TCP v1/v2、UDP v2） | 连接池与容量在两端；PP 运行时无关 |
 | **P2** | UDP 转发（`Datagram` 帧、映射表、超时/丢弃策略）+ 入口 PROXY 解析（`trusted_proxies` 强制） | UDP 在服务端/客户端两侧，PP 支持反代部署 |
 | **P3** | Tokio + QUIC（`quinn`） | 成熟生态快速验证 |
 | **P4** | Tokio + KCP（`rust_tokio_kcp`） | 弱网场景 |
@@ -22,6 +22,7 @@
 
 - **2026-11-20：P0 骨架落地。** Cargo workspace 与五个 crate 建立；`srcp-core` 完成 10 字节帧头编解码（含单测）；`srcp-transport` 完成 Tokio/Compio 编译期互斥与 TCP 同形接口；`srcp-proxy` 固定版本枚举与长度常量。
 - **2026-11-21：P0 全链路可用（Tokio + TCP）。** `srcp-core` 补齐握手、HandshakeError、身份签名、token HMAC、临时 X25519、AEAD/重密钥、zstd、流级窗口与帧 payload 编解码；`srcp-transport` 增加 Tokio 帧驱动；`srcp-server` / `srcp-client` 实现配置、密钥/token 工具、控制连接注册、单数据连接 `Attach` 与 TCP 转发。使用说明见 `docs/p0-usage.md`。
+- **2026-11-21：P1 设计冻结，待实现。** 连接池 `N/auto`、`attach_token` 并发配额、`GoAway{scale_down}` 排空、三层容量握手字段（`stream_window`/`connection_window`/`buffer_bytes`）、出口 PP（TCP v1/v2、UDP v2）与 `dst_addr` 默认语义已写入 ADR-0011/0012/0013/0014/0015/0018 及 `wire-v1`。
 
 ## 理由
 
@@ -35,6 +36,7 @@ Tokio 生态可快速交付核心能力（帧协议、PROXY、加密压缩、真
 ## 后果
 
 - P0–P2 交付最小可用版本；P3–P4 补齐 Tokio 侧全传输；P5–P6 完成 Compio 后端。
+- P1 在 `Hello/HelloAck` 增加三个容量字段，与 P0 线上不兼容；v1 尚未发布，不保留 P0 兼容，升级时两端需同时替换。P1 的出口 PP 不改变服务端入口信任边界，入口 UDP v2 仍在 P2。
 - P1/P2 的体量明显大于原计划：P1 含池化与出口 PP，P2 含 UDP 与入口 PP。若排期紧，可拆成 P1a（池）、P1b（出口 PP）、P2a（UDP）、P2b（入口 PP），阶段编号不变。
 - 应用层 AEAD 从 P0 起对 TCP/KCP 强制生效；P3/P5 的 QUIC 依赖 TLS 1.3，不再叠应用层 AEAD，业务帧 `flags.bit1=0`。
 - 后端在**编译期互斥**（ADR-0017）：P5/P6 是独立构建，不是同一二进制内的运行时开关；发布物按后端分两套，跨后端对比用两个进程。

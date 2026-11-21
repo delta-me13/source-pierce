@@ -9,7 +9,7 @@
 | **项目** | 透源 · SourcePierce（缩写 `srcp`） |
 | **文档状态** | 基线（0001–0010）已接受；0011–0015、0017–0019 已接受；0016 提议中 |
 | **范围** | 内网穿透小程序：多协议传输、PROXY protocol、真实 IP 透传、加密压缩、双运行时 |
-| **语言** | Rust（edition 2024，MSRV 1.85 起） |
+| **语言** | Rust（edition 2024，MSRV 1.100 起） |
 | **部署前提** | 公网服务端具有公网 IP；内网客户端处于 NAT 之后，主动外连 |
 
 **关键约束**：三种传输的 I/O 模型差异大（QUIC/KCP 基于 UDP）；实际部署可能包含前置反代/NAT/负载均衡；项目同时要求 Tokio 与 Compio 作为底层驱动。
@@ -23,7 +23,7 @@
 | **已取代（Superseded）** | 被更新的 ADR 取代，保留原文供追溯 |
 | **已否决（Rejected）** | 评估后不采用，保留理由避免重复讨论 |
 
-> ADR-0011 ～ ADR-0018 为 2026-11-19 架构评审提出的补充决策。2026-11-20 已确认 ADR-0014（连接池）、ADR-0015（`trusted_proxies`）、ADR-0017（cfg 单态化）、ADR-0018（UDP 必选）并转为「已接受」；其余仍为「提议」，确认后再转。ADR-0019（服务端身份密钥、token、user 命名空间）为 2026-11-20 新增并已接受，替代 ADR-0011 原先的全局 PSK 认证模型。2026-11-21 已确认 ADR-0011/0012/0013 并转为「已接受」；0016 仍待 QUIC 参数细化。
+> ADR-0011 ～ ADR-0018 为 2026-11-19 架构评审提出的补充决策。2026-11-20 已确认 ADR-0014（连接池）、ADR-0015（`trusted_proxies`）、ADR-0017（cfg 单态化）、ADR-0018（UDP 必选）并转为「已接受」；其余仍为「提议」，确认后再转。ADR-0019（服务端身份密钥、token、user 命名空间）为 2026-11-20 新增并已接受，替代 ADR-0011 原先的全局 PSK 认证模型。2026-11-21 已确认 ADR-0011/0012/0013 并转为「已接受」；0016 仍待 QUIC 参数细化。2026-11-21 晚完成 P1 设计冻结：`attach_token` 改为并发配额、三层容量握手字段、出口 PP（TCP v1/v2、UDP v2）、`dst_addr` best-effort，已回写 0011/0012/0013/0014/0015/0018 与 wire-v1。
 
 ## 决策日志
 
@@ -41,6 +41,7 @@
 | 2026-11-20 | TCP/KCP 用临时 X25519 ECDH 提供前向保密；token 仅认证、不参与 KDF；固定身份私钥只签名/证书 | ADR-0011、0019 |
 | 2026-11-21 | 握手帧 4 KiB/5 s；rekey 32 GiB；`token_id` 由 token 派生；`Register` ≤128 且全局状态；半关闭简化为单个 `FIN`；UDP 不占连接窗口；QUIC 用 SPKI pin + 有效期、跳过 SAN/hostname；同一 identity 可用三协议；不同 identity 同协议可共用端口（自动分组）；统一错误码与 flags 矩阵；移除 `allow_client` | ADR-0011/0012/0013/0014/0016/0019 |
 | 2026-11-21 | 增加 `HandshakeError`（0x11）作为版本无关的握手失败诊断；ADR-0011/0012/0013 转「已接受」 | ADR-0011、0012、0013、wire-v1 |
+| 2026-11-21 | P1 设计冻结：`attach_token` 并发配额；三层容量握手字段；出口 PP TCP v1/v2、UDP v2；`dst_addr` best-effort、不引入 `public_addr` | ADR-0011/0012/0013/0014/0015/0018、wire-v1 |
 
 ## 索引
 
@@ -52,18 +53,18 @@
 | [0004](0004-dual-runtime.md) | 双运行时策略：Tokio 先行，Compio 接入 | 已接受（2026-11-20 编译期互斥） | 0005、0017 |
 | [0005](0005-transports.md) | TCP / KCP / QUIC 三传输支持策略 | 已接受 | 0016、0018 |
 | [0006](0006-proxy-protocol.md) | PROXY protocol 作为两处可选适配层 | 已接受（依赖选型与 UDP 范围见 0015、0018） | 0015、0018 |
-| [0007](0007-real-ip.md) | 真实 IP 四步透传链路 | 已接受（补 `dst_addr`/`proto` 见 0015、0014） | 0014、0015 |
+| [0007](0007-real-ip.md) | 真实 IP 四步透传链路 | 已接受（补 `dst_addr`/`proto`；P1 修订 `dst_addr` 为 best-effort） | 0014、0015 |
 | [0008](0008-crypto-compression.md) | 加密与压缩在应用帧层统一处理 | 已接受（加密边界见 0011/0016） | 0011、0016 |
 | [0009](0009-framing.md) | 应用层帧协议与多路复用 | 已接受（线格式见 0012、流控见 0013） | 0012、0013 |
 | [0010](0010-roadmap.md) | 实施路线 P0–P6 | 已接受（2026-11-20 调整阶段内容） | 全部 |
 | [0011](0011-handshake-and-frame-crypto.md) | 会话握手、密钥派生与帧加密 | 已接受（token + 身份密钥 + X25519 FS、握手 4 KiB、rekey 32 GiB、HandshakeError） | 0008、0012、0016、0019 |
 | [0012](0012-wire-format.md) | 帧线格式、长度上限与版本策略 | 已接受（握手 4 KiB、压缩上限、flags 矩阵、HandshakeError） | 0009、0011、0014、0018、0019 |
 | [0013](0013-stream-lifecycle-flow-control.md) | 流生命周期、流控与背压 | 已接受（单 FIN、UDP 不占窗口、OpenAck 前 Data、统一错误码） | 0009、0012、0014、0018、0019 |
-| [0014](0014-tunnel-registration.md) | 隧道注册、数据连接池与控制面 | 已接受（连接池 N/auto；0019 补充 user/token；注册上限/Attach TTL 已补） | 0007、0012、0013、0019 |
-| [0015](0015-proxy-protocol-trust.md) | 入口 PROXY protocol 信任模型 | 已接受（`trusted_proxies` 强制） | 0006、0007 |
+| [0014](0014-tunnel-registration.md) | 隧道注册、数据连接池与控制面 | 已接受（连接池 N/auto；0019 补充 user/token；P1 并发配额/三层容量） | 0007、0012、0013、0019 |
+| [0015](0015-proxy-protocol-trust.md) | 入口 PROXY protocol 信任模型与出口注入 | 已接受（`trusted_proxies` 强制；P1 出口 PP/UDP v2） | 0006、0007、0018 |
 | [0016](0016-quic-security.md) | QUIC 凭据、加密边界与流映射 | 提议（QUIC 仅 TLS、池 A、pin+有效期、同协议共端口已定；QUIC 参数待细化） | 0005、0011、0019 |
 | [0017](0017-sans-io-core.md) | 编译期选择后端与具体化 `TunnelStream`（修正 0003） | 已接受（cfg 单态化，运行时不切换） | 0003、0004 |
-| [0018](0018-udp-scope.md) | UDP 转发（v1 必选） | 已接受 | 0005、0006、0012、0013 |
+| [0018](0018-udp-scope.md) | UDP 转发（v1 必选） | 已接受（P1 UDP v2 出口 PP） | 0005、0006、0012、0013、0015 |
 | [0019](0019-identity-token-namespace.md) | 服务端身份密钥、客户端 token 与 `user` 命名空间 | 已接受（2026-11-21 补 token_id 派生/入口模式/移除 allow_client） | 0011、0014、0016 |
 
 评审报告见 [docs/architecture/review-2026-11-19.md](../architecture/review-2026-11-19.md)；基线文档的 Crate 结构 / Feature 组织 / 配置示例见 [基线附录](../architecture/baseline-appendix.md)；帧与握手的字节布局见 [Wire Protocol v1 草案](../protocol/wire-v1.md)。

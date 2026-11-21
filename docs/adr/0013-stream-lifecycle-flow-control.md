@@ -1,6 +1,6 @@
 # ADR-0013：流生命周期、流控与背压
 
-- 状态：已接受（2026-11-21：单 FIN、UDP 不占连接窗口、OpenAck 前允许 Data、统一错误码；32 MiB 本地准入与 stream_id 不回绕沿用 2026-11-20 决策）
+- 状态：已接受（2026-11-21：单 FIN、UDP 不占连接窗口、OpenAck 前允许 Data、统一错误码；2026-11-21 补充 P1 三层容量与连接级窗口）
 - 日期：2026-11-19（2026-11-21 修订）
 - 关联：ADR-0009、ADR-0012、ADR-0014、ADR-0018、ADR-0019
 
@@ -20,7 +20,13 @@ ADR-009 只有 `Open/Data/Close` 三个帧，缺三样东西：
 2. **Open/OpenAck**：服务端为每个访客连接/映射在选定的数据连接上分配 `stream_id`（v1 仅服务端发起），发 `Open{user, tunnel, proto, src_addr, dst_addr}`；`proto=0` 为 TCP、`1` 为 UDP。客户端建立本地 TCP 连接或 UDP socket 后回 `OpenAck{ok|error_code}`。`Open` 之后、`OpenAck` 之前，服务端可以发送最多 64 KiB `Data`；客户端必须按 `Open` 先建流状态并缓冲。`OpenAck` 失败回 `Close{RST, error_code}`，之后到达的 `Data` 丢弃；`OpenAck` 超时 10 s 由服务端回 `Close{RST, target_timeout}`，迟到的 `OpenAck` 忽略。
 3. **标识与半关闭**：`stream_id` 在**每条数据连接内**分配，`(conn_id, stream_id)` 全局唯一；单调递增、**永不复用**，bit31 必须为 0；达到 2^31-1 后关闭该数据连接、由池补建，**不回绕**。`Close{flags, error_code}` 的 `flags` 只有两种：`FIN`（发送方不再发送 `Data`，仍可接收）与 `RST`（立即释放，丢弃双向缓冲）。`FIN` 是单向的：双方各自发出 `FIN` 后才释放 `stream_id`；收到 `RST` 立即释放。不再使用 `FIN_R/FIN_W` 两个方向位，避免“从谁视角”的歧义。
 4. **错误码（与 wire 统一枚举一致）**：`0 ok`、`8 unauthorized`、`10 target_unreachable`、`11 target_timeout`、`12 too_many_streams`、`14 protocol_error`、`15 internal`、`16 canceled`、`17 idle_timeout`、`18 message_too_large`。`OpenAck`、`Close` 只使用这些值；`AuthAck`/`RegisterAck` 使用同一枚举的子集（见 wire-v1）。
-5. **TCP 流的信用式流控**：每流初始窗口 256 KiB，`WindowUpdate{delta}` 增量补充，`stream_id=0` 表示连接级、非 0 表示流级；连接级初始窗口 8 MiB；**每客户端总缓冲 32 MiB 是服务端本地准入上限，不是线上窗口**（ADR-0014）——服务端跨所有数据连接统计排队字节，超限时暂停读取访客 TCP、丢弃 UDP，不新增帧。窗口上限：流 4 MiB、连接 64 MiB；`WindowUpdate` 使窗口超过上限即协议错误。接收方缓冲达到窗口即**停止从该连接读取**，形成真背压。
+5. **TCP 流的信用式流控（三层）**：
+   - **流窗口**：每流初始 `stream_window`（默认 256 KiB，范围 64 KiB–4 MiB，上限 4 MiB），`WindowUpdate{stream_id≠0, delta}` 增量补充。
+   - **连接窗口**：每数据连接初始 `connection_window`（默认 8 MiB，范围 256 KiB–64 MiB，上限 64 MiB），`WindowUpdate{stream_id=0, delta}` 增量补充。`Data` 同时消耗所在流的窗口和所属连接的窗口；`Datagram` 两者都不消耗。
+   - **本地准入**：每客户端 `buffer_bytes`（默认 32 MiB，范围 1 MiB–1 GiB）是**本地准入上限，不是线上窗口**。服务端跨所有数据连接统计排队字节；客户端同样按自己的 `buffer_bytes` 统计本地待写字节。达到上限时 TCP 停止读取对应源，UDP 丢弃，不新增控制帧。
+   - 三个字段在 `Hello/HelloAck` 中协商，生效值 = `min(客户端, 服务端)`；同时要求 `max_frame ≤ stream_window ≤ connection_window ≤ buffer_bytes`（均为生效值），否则握手失败。每个方向独立使用自己作为接收方的流窗口与连接窗口；`buffer_bytes` 两端各自在本地执行，但取值相同。
+   - 接收方在字节写出/释放后分别回 `WindowUpdate`：流级和连接级各一次；窗口为 0 时停止读取对应源。窗口超过上限（流 4 MiB、连接 64 MiB）即协议错误。
+   - 初始 `connection_window` 不得超过 `buffer_bytes`；运行中连接窗口可增长到 64 MiB，但本地排队字节始终以 `buffer_bytes` 为硬上限，所以窗口大于准入上限时表现为 TCP 背压，而不是内存放大。
 6. **UDP 流不适用阻塞式背压**：每流队列默认 256 个数据报 / 1 MiB，按**数据报**而不是按帧计数；队列满时**丢弃整个数据报（含未发送分片）并计数**，绝不因为一条 UDP 流停止读取整条连接（那会连带卡住同连接上的 TCP 流）。**UDP 帧不消耗 ADR-0013 的连接窗口信用**，否则丢弃后信用无法归还，会把连接窗口耗死并连带 TCP 流；UDP 内存只受“每流队列上限”和“每客户端总缓冲上限”约束。UDP 帧不做应用层重传。
 7. **并发上限**：每数据连接默认 256 条流（可配 1–4096），超过直接回 `OpenAck{too_many_streams}`，不影响已有流。
 8. **空闲与保活**：TCP 流 300 s 无双向数据即关闭；UDP 流 `udp_idle_timeout`（默认 60 s）无数据报即关闭；连接级 `Ping` 间隔 TCP 30 s、UDP（KCP/QUIC）15 s，连续 3 次无 `Pong` 判定断链。
@@ -38,8 +44,10 @@ ADR-009 只有 `Open/Data/Close` 三个帧，缺三样东西：
 
 ## 后果
 
-- 每条 TCP 流需要窗口计数与缓冲队列；每连接内存上限 = 8 MiB，客户端级由 32 MiB 总配额兜底。
+- 每条 TCP 流需要流窗口、连接窗口与缓冲队列；每连接初始窗口由 `connection_window` 决定，客户端级由 `buffer_bytes` 总配额兜底。默认值仍是 8 MiB / 32 MiB，但不再写死。
+- 三层窗口（流、连接、本地准入）必须同时推进：只回填流窗口而忘记连接窗口会让连接窗口先耗尽，表现为“单流还能收、整条连接却停了”；实现与测试必须把两者绑定。
 - 双层窗口（应用层 + 传输层）需避免互相锁死：应用层窗口必须 ≥ 传输层可接纳量，否则会出现“对端等窗口更新、我方等传输层可写”的死锁。
+- 连接窗口的 `stream_id=0` 分支必须真正生效；P0 把它当普通流查找并丢弃，P1 修复后要补“连接窗口耗尽 / 回填 / 超上限”测试。
 - UDP 流需要独立的队列与丢弃计数，指标要区分“因队列满丢弃”“因超长丢弃”；UDP 不参与连接窗口。
 - 池化后 `stream_id` 不再是全局唯一，日志、指标、排障必须带 `conn_id`。
 - KCP/QUIC 自带重传，`WindowUpdate` 丢失由传输层保证可靠，无需应用层重发。

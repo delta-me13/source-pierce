@@ -1,6 +1,6 @@
 # ADR-0012：帧线格式、长度上限与版本策略
 
-- 状态：已接受（2026-11-21：握手帧 4 KiB/5 s、压缩上限、flags 矩阵、`Open` 增加 `user`、`HandshakeError` 0x11）
+- 状态：已接受（2026-11-21：握手帧 4 KiB/5 s、压缩上限、flags 矩阵、`Open` 增加 `user`、`HandshakeError` 0x11；2026-11-21 补充 P1 容量字段与 `dst_addr` 语义）
 - 日期：2026-11-19（2026-11-21 修订）
 - 关联：ADR-0009、ADR-0011、ADR-0013、ADR-0014、ADR-0018、ADR-0019
 
@@ -29,9 +29,9 @@ ADR-009 给的是 Rust 结构体，不是线上字节布局：没有字节序、
    - **流级帧**（`Open`/`OpenAck`/`Data`/`Datagram`/`Close`）必须 `stream_id≠0` 且属于已 Open 的流；
    - **`WindowUpdate`** 是唯一例外：`stream_id=0` 表示连接级窗口，`stream_id≠0` 表示流级窗口；
    - `stream_id` 的 bit31 必须为 0；达到 2^31-1 后关闭该数据连接，由池补建，**禁止回绕或复用**。
-8. **Open 载荷**：紧凑二进制 + 长度前缀（`u8`/`u16` 长度 + UTF-8 字节；地址用 family 字节 + 4/16 字节 + u16 端口），不使用 JSON/TOML。字段为 `user`、`tunnel`、`proto`（0=tcp，1=udp）、`src_addr`、`dst_addr`。**载荷不含 `target`**：目标地址属于客户端本地配置（ADR-0014）。`user` 与 `client_id` 一起构成隧道命名空间 `(client_id, user, name)`（ADR-0019）。
+8. **Open 载荷**：紧凑二进制 + 长度前缀（`u8`/`u16` 长度 + UTF-8 字节；地址用 family 字节 + 4/16 字节 + u16 端口），不使用 JSON/TOML。字段为 `user`、`tunnel`、`proto`（0=tcp，1=udp）、`src_addr`、`dst_addr`。**载荷不含 `target`**：目标地址属于客户端本地配置（ADR-0014）。`user` 与 `client_id` 一起构成隧道命名空间 `(client_id, user, name)`（ADR-0019）。`dst_addr` 是 **best-effort 的公网入口地址**，不是本地 `target`：TCP 取 accepted `local_addr()`（取不到时用监听地址），UDP 取 socket `local_addr()`；通配绑定时 IP 可以是 `0.0.0.0`/`::`，端口仍应等于 `remote_port`。出口 PP 原样使用该值；审计不依赖它（ADR-0015）。
 9. **Datagram 分片**：一个 UDP 数据报用 1..n 个 `Datagram` 帧承载，`flags.bit3/bit4` 标记首/末片；单帧载荷仍受 `max_frame` 限制，单报总长 ≤65507 字节。同一数据报的分片不得与其他数据报交错；接收方按 `stream_id` 重组。`Datagram` 只允许出现在 `proto=udp` 的流上。
-10. **Attach 载荷**：`session_id`(8 B) + `attach_token`(16 B)，在数据连接完成握手后、任何 `Open` 之前发送；服务端校验后把该连接绑定到会话（ADR-0014）。没有 `Attach` 的连接收到 `Open` 即协议错误；控制连接收到 `Attach`/`Open`/`Data`/`Datagram` 同样协议错误；数据连接收到 `Register` 也是协议错误。控制连接的第一帧只能是 `Register`，数据连接的第一帧只能是 `Attach`。
+10. **Attach 载荷**：`session_id`(8 B) + `attach_token`(16 B)，在数据连接完成握手后、任何 `Open` 之前发送；服务端校验后把该连接绑定到会话（ADR-0014）。`attach_token` 是**并发配额**而不是总次数配额：有效期与控制连接一致，不设独立 TTL；每条成功 `Attach` 占用一个槽，数据连接关闭释放，活跃槽数不得超过 `RegisterAck.max_data_connections`。没有 `Attach` 的连接收到 `Open` 即协议错误；控制连接收到 `Attach`/`Open`/`Data`/`Datagram` 同样协议错误；数据连接收到 `Register` 也是协议错误。控制连接的第一帧只能是 `Register`，数据连接的第一帧只能是 `Attach`。
 11. 协议细节（各帧载荷逐字段定义、错误码、状态机）落到独立文档 `docs/protocol/wire-v1.md`，ADR 只冻结**帧头与约束**，避免 ADR 变成规范草稿。`HandshakeError` 的载荷布局属于版本无关的握手诊断，必须在 v1 冻结；其 `status` 使用统一枚举。
 
 ## 理由
@@ -50,6 +50,7 @@ ADR-009 给的是 Rust 结构体，不是线上字节布局：没有字节序、
 - 帧头不加密、可被观察（类型、流号、长度），这属于可接受的元数据泄露；如需隐藏流量特征，属于 v2 的传输伪装议题。
 - `flags.bit1` 不是“可关的开关”，而是传输策略的断言：TCP/KCP 业务帧恒为 1，QUIC 业务帧恒为 0；接收方按传输校验，错配即协议错误，避免实现分叉。
 - QUIC 帧少了 12 B nonce + 16 B tag 的每帧开销，但也失去了应用层独立的帧头认证；完整性完全依赖 TLS，TLS 终止点变化时必须重新评估（ADR-0016）。
+- P1 在 `Hello/HelloAck` 末尾增加三个 `u32` 容量字段（ADR-0011），因此与 P0 线上不兼容；v1 尚未发布，本次不保留 P0 兼容，部署时两端需同时升级。
 
 ## 备选方案
 

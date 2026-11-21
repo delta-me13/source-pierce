@@ -1,6 +1,6 @@
 # srcp Wire Protocol v1（草案）
 
-- 状态：草案，跟随 ADR-0011/0012/0013/0014/0016/0018/0019；未冻结，实现前可改
+- 状态：草案，跟随 ADR-0011/0012/0013/0014/0015/0016/0018/0019；未冻结，实现前可改（2026-11-21 补充 P1 容量字段、出口 PP 与 `dst_addr` 语义）
 - 日期：2026-11-21
 - 适用范围：TCP / KCP / QUIC 三种传输上的同一条应用层帧协议
 
@@ -12,7 +12,7 @@
 
 - 所有整数大端序（network order）。
 - `string` = `u16` 字节长度 + UTF-8 字节（长度 ≤1024）。
-- `addr` = `family:u8`（4 或 6）+ 4/16 字节地址 + `port:u16be`。
+- `addr` = `family:u8`（4 或 6）+ 4/16 字节地址 + `port:u16be`。地址可以是 `0.0.0.0`/`::`，表示未指定；`Open.dst_addr` 允许未指定，接收方不得把它当成“具体公网地址”做安全判断。
 - `bytes` = `u32` 长度 + 原始字节（仅用于可能超过 64 KiB 的字段；普通字段用 `string`）。
 - `key_id` = 16 字节，`SHA-256(SPKI(public_key))[0..16]`；客户端从公钥计算。
 - `token_id` = 16 字节，`SHA-256(token_secret)[0..16]`（公开指纹，不是秘密）。
@@ -37,11 +37,16 @@
 client                                  server
   |-- Hello{ver,caps,required_caps,      |
   |          key_id,token_id,             |
-  |          client_nonce,ecdh_pk,...} -->|
+  |          client_nonce,ecdh_pk,...     |
+  |          max_frame,stream_window,     |
+  |          connection_window,           |
+  |          buffer_bytes} -------------->|
   |<-- HelloAck{ver,caps,required_caps,   |
   |             key_id,server_nonce,      |
   |             ecdh_pk,suite,max_frame,  |
-  |             sig_s} -------------------|
+  |             stream_window,            |
+  |             connection_window,        |
+  |             buffer_bytes,sig_s} ------|
   |-- Auth{mac_c} ---------------------->|
   |<-- AuthAck{status,mac_s2} -----------|
   |== TCP/KCP: 之后业务帧 AEAD 加密 ======|
@@ -71,6 +76,7 @@ k_auth = HKDF-Expand(HKDF-Extract(salt=client_nonce, ikm=token_secret),
 ```
 
 - `client_nonce/server_nonce` 各 32 字节随机；`key_id/token_id` 在 `CH` 中，`sig_s` 覆盖它们。
+- P1 的 `stream_window`/`connection_window`/`buffer_bytes` 位于 `CH`/`SH` 中，因此自动被 `sig_s`、`mac_c`、`mac_s2` 的转录覆盖；不需要新增 KDF 标签。
 - 服务端用 token 校验 `mac_c`；客户端用 `key_id` 对应的公钥（可来自公钥集）校验 `sig_s`。`client_id` 由 token 得到，不出现在帧中。
 - 签名必须用 `key_id` 对应公钥验签；`HelloAck.key_id` 必须与 `Hello.key_id` 一致。
 
@@ -106,6 +112,9 @@ k_s2c = HKDF-Expand(PRK, "srcp/1 s2c" || th, 32)
 | `suite_count` | u8 | 1..=8 |
 | `suites` | u16 × count | 1=AES-256-GCM，2=ChaCha20-Poly1305 |
 | `max_frame` | u32 | 客户端上限，1 KiB–64 KiB |
+| `stream_window` | u32 | 每流初始接收窗口，64 KiB–4 MiB，默认 256 KiB |
+| `connection_window` | u32 | 每数据连接初始接收窗口，256 KiB–64 MiB，默认 8 MiB |
+| `buffer_bytes` | u32 | 每客户端本地准入上限，1 MiB–1 GiB，默认 32 MiB；不是线上窗口 |
 
 `HelloAck`（0x02）：
 
@@ -119,7 +128,14 @@ k_s2c = HKDF-Expand(PRK, "srcp/1 s2c" || th, 32)
 | `server_ecdh_pk` | ecdh_pk | TCP/KCP 32B；QUIC 0B |
 | `suite` | u16 | 选定套件 |
 | `max_frame` | u32 | `min(双方)` |
+| `stream_window` | u32 | `min(双方)`，生效流窗口 |
+| `connection_window` | u32 | `min(双方)`，生效连接窗口 |
+| `buffer_bytes` | u32 | `min(双方)`，生效本地准入上限 |
 | `sig_s` | [u8;64] | 服务端身份私钥签名，见 2.3 |
+
+- 容量字段协商：双方各自校验本地值在范围内，再对每个字段取 `min`；合并后必须满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer_bytes`，否则服务端回 `HandshakeError{status=unsupported_caps}`（单边越界回 `malformed`）。`HelloAck` 中填生效值，客户端必须按 `HelloAck` 的值执行，不得再使用自己的原始值。
+- `buffer_bytes` 是本地准入，不产生线上信用；它只约束“可排队字节”，真正的发送信用仍是流窗口与连接窗口。
+- P1 与 P0 的 `Hello/HelloAck` 不兼容（P0 没有这三个字段）；v1 尚未发布，不做兼容解析。
 
 `Auth`（0x03）：
 
@@ -264,6 +280,7 @@ u16      max_data_connections
 - 分批不是事务：后续批次失败不回滚已成功批次；客户端自行决定重试或退出。
 - `status` 非 0 的条目不会占用端口。
 - 客户端身份由 token 的 `client_id` 决定，`allow_client` 已移除；`Register`/`RegisterAck` 不携带 `client_id`。
+- `max_data_connections` 是服务端的并发上限；客户端实际池大小 `min(desired, max_data_connections)`，不得对超出部分发注定失败的 `Attach`。
 
 ### 4.3 Attach（0x10）
 
@@ -273,8 +290,9 @@ u8[16] attach_token
 ```
 
 - 数据连接在 `AuthAck` 之后**第一条**帧必须为 `Attach`，否则协议错误。
-- 服务端校验通过后才把该连接加入池；之后才可能收到 `Open`。`attach_token` 为会话级凭证：控制连接关闭即失效，TTL 5 分钟，最多使用 `max_data_connections` 次；失败计入限速。
-- 校验失败：`GoAway{auth_failed}` + 关闭。
+- 服务端校验通过后才把该连接加入池；之后才可能收到 `Open`。`attach_token` 是会话级**并发配额**：有效期与控制连接一致，不设独立 TTL；每条成功 `Attach` 占用一个槽，数据连接关闭释放，活跃槽数不得超过 `max_data_connections`；失败计入限速。
+- 校验失败：token 无效/会话不存在回 `GoAway{auth_failed}`；活跃槽已满回 `GoAway{overload}`；两者都关闭连接。
+- 客户端应在 `Attach` 成功后把该连接计入池；连接关闭（含被 `GoAway` 关闭）后释放槽，并按目标池大小补建。
 
 ### 4.4 Ping / Pong（0x0A / 0x0B）
 
@@ -309,7 +327,7 @@ addr   dst_addr
 ```
 
 - 服务端发起；`proto` 必须与注册时的 `proto` 一致。
-- `dst_addr` 是公网入口地址（PP destination 或本地监听地址），用于出口 PP。
+- `dst_addr` 是 **best-effort 的公网入口地址**，不是本地 `target`：TCP 取 accepted `local_addr()`（取不到时用监听地址），UDP 取 socket `local_addr()`。通配绑定时 IP 可以是 `0.0.0.0`/`::`；NAT/反代后是 NAT 后的地址。出口 PP 原样使用该值；审计不依赖它（ADR-0015）。
 - **不含 target**；客户端按 `(user, tunnel)` 查本地配置。
 - 服务端按 `(client_id, user, tunnel)` 路由；`client_id` 来自 token，不在帧中。
 
@@ -343,8 +361,9 @@ u8 status   # 0 ok；其余见错误码
 u32 delta
 ```
 
-- `stream_id=0` 表示连接级窗口，否则为流级。
-- 窗口不得超过实现上限（流 4 MiB、连接 64 MiB）；溢出即协议错误。
+- `stream_id=0` 表示连接级窗口，否则为流级；两级窗口分别维护，`Data` 同时消耗两级，`Datagram` 不消耗。
+- 初始值来自握手的 `stream_window`/`connection_window`（生效值）；窗口不得超过上限（流 4 MiB、连接 64 MiB），溢出即协议错误。
+- 接收方在字节写出/释放后分别回填流级和连接级 `WindowUpdate`；只回填一级会让另一级先耗尽。
 
 ### 5.6 Close（0x09）
 
@@ -359,23 +378,24 @@ u16 error_code
 
 ## 6. 流控与状态机
 
-- 流初始窗口 256 KiB，连接窗口 8 MiB；每客户端 32 MiB 是服务端**本地准入上限**，不是线上窗口，通过暂停读/丢弃 UDP 执行。
-- TCP 流：接收缓冲达到窗口即停止读该连接，形成背压。
-- UDP 流：队列上限 256 个数据报 / 1 MiB；队列满时丢弃整个数据报，不阻塞连接。UDP 不消耗连接窗口信用，内存只受每流队列与每客户端总缓冲上限约束。
+- 三层容量：流窗口默认 256 KiB（64 KiB–4 MiB）、连接窗口默认 8 MiB（256 KiB–64 MiB）、每客户端本地准入默认 32 MiB（1 MiB–1 GiB）。三者由 `Hello/HelloAck` 协商，生效值逐项取 `min`，并满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer_bytes`；违反即握手失败。
+- 窗口是**双向独立**的：每个方向各自维护流窗口和连接窗口；`Data` 同时消耗两级信用，`Datagram` 两者都不消耗。接收方写出/释放字节后分别回填流级与连接级 `WindowUpdate`。
+- `buffer_bytes` 是两端各自的**本地准入上限，不是线上窗口**：服务端跨所有数据连接统计访客侧排队字节，客户端统计目标侧排队字节；TCP 达到上限时停止读取对应源，UDP 队列满时丢弃整个数据报，不阻塞连接。
+- 初始 `connection_window` 不得超过 `buffer_bytes`；运行中连接窗口可增长到 64 MiB，但本地排队字节始终以 `buffer_bytes` 为硬上限，表现为 TCP 背压而不是内存放大。
 - 状态：`Opening → Open → HalfClosedLocal/Remote → Closed`；非法迁移即协议错误。
 - 空闲：TCP 流 300 s；UDP 流 60 s；连接 `Ping` TCP 30 s、UDP 15 s，3 次无 `Pong` 断开。
 
 ## 7. 连接池
 
 - 控制连接：每客户端一条，只承载握手、`Register`、`Ping/Pong`、`GoAway`；第一帧必须是 `Register`。
-- 数据连接：`data_connections = N`（1..=64）或 `auto`；每条独立握手 + `Attach`，第一帧必须是 `Attach`。
+- 数据连接：`data_connections = N`（1..=64）或 `auto`；每条独立握手 + `Attach`，第一帧必须是 `Attach`。`attach_token` 是控制连接生命周期内的并发配额，不设独立 TTL；每条成功 `Attach` 占一个槽，连接关闭释放。
 - 路由键：`(client_id, user, name)`；`client_id` 来自 token，`key_id/identity` 不进入路由键（ADR-0019）。
 - QUIC：每条数据连接 = 一条独立 QUIC 连接 + 一条双向流；控制连接独立；`N` 条数据连接 = `N` 条 QUIC 连接 + 1 条控制连接（ADR-0016 方案 A）。
 - 控制连接收到 `Attach`/`Open`/`Data`/`Datagram` 为协议错误；数据连接收到 `Register` 同样为协议错误。
-- 流分配：服务端按“活跃流最少”选择数据连接，`stream_id` 每连接独立、从 1 单调递增。
-- 自动扩缩容在客户端执行；服务端只做 `max_data_connections_per_client` 上限。
-- 缩容：`GoAway{scale_down}` → 停止分配新流 → 等在途流结束或 30 s → 关闭。
-- 单条数据连接断开只 RST 其上的流；控制连接断开关闭全部数据连接。
+- 流分配：服务端按“活跃流最少”选择数据连接，并列时轮询；`stream_id` 每连接独立、从 1 单调递增；日志/指标必须带 `conn_id`（服务端本地分配，不在线上）。
+- 自动扩缩容在客户端执行；服务端只做 `max_data_connections_per_client` 上限。客户端池大小取 `min(desired, RegisterAck.max_data_connections)`，槽满时服务端回 `GoAway{overload}`，客户端降低并发而不是重试风暴。
+- 缩容：客户端在目标数据连接上发 `GoAway{scale_down}`；服务端收到后停止在该连接分配新流，已有流继续，在途流结束或 30 s 后由服务端关闭；客户端标记 draining，继续服务已分配流，35 s 仍未关闭则强制关闭。
+- 单条数据连接断开只 RST 其上的流并释放 `attach_token` 槽；控制连接断开关闭全部数据连接并使 token 失效。
 
 ## 8. UDP 转发
 
@@ -383,7 +403,9 @@ u16 error_code
 - 新映射：服务端分配流并发 `Open{user, tunnel, proto=1}`；客户端建立 connected UDP socket。
 - 超时：`udp_idle_timeout`（60 s）无双向数据报 → `Close{idle_timeout}`，删除映射。
 - 单隧道并发映射上限 `udp_max_flows`（4096）。
-- PP：UDP 入口/出口都不注入；真实 IP 取 UDP 源地址。
+- PP 出口：`[[client.tunnel]].proxy_protocol = "v2"` 时，每个数据报写入 PP v2 `Protocol::Datagram` header，header + payload 必须在同一个 datagram 内；`v1` + UDP 是配置错误。IPv4 header 28 B、IPv6 52 B，业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报并计数。本地 UDP 服务必须逐个 datagram 解析。
+- PP 入口：P2 才支持 v2，强制 `trusted_proxies`，按每个 datagram 独立解析，失败丢弃该数据报；KCP/QUIC 不做 PP。默认 `off`；真实 IP 取 UDP 源地址。
+- `dst_addr`：取隧道 socket `local_addr()`；通配时为 `0.0.0.0`/`::`，端口为 `remote_port`。它是 best-effort，不是本地 `target`，也没有 `public_addr` 配置项。
 
 ## 9. 错误码
 
@@ -414,11 +436,16 @@ u16 error_code
 
 `GoAway.code` 是独立枚举：`0 normal`、`1 scale_down`、`2 protocol_error`、`3 overload`、`4 auth_failed`，不与 `Status` 混用。
 
+- `Attach` 槽满用 `GoAway{overload}`；token 无效用 `GoAway{auth_failed}`。
+- `src_addr` 与具体的 `dst_addr` 地址族不一致（IPv4-mapped 归一化后）时，用 `Status::protocol_error` 拒绝，不写半截 PP header；不新增错误码。
+- `dst_addr` 的 IP 为 `0.0.0.0`/`::` 不算地址族错误；按源地址族选择未指定地址即可。
+
 ## 10. 版本与兼容
 
 - `ver=1`；不兼容变更走 `ver=2` + 新 ALPN / 端口。
 - 同版本内的新增能力靠 `caps`/`required_caps`（ADR-0011）；未协商的能力不得发送对应帧。
 - v1 帧类型集合冻结；新增帧类型属于不兼容变更，走 v2，不靠“忽略未知类型”扩展。
+- P1 在 `Hello/HelloAck` 末尾增加三个 `u32` 容量字段，因此 **P0 与 P1 线上不兼容**。v1 尚未发布，本次不保留 P0 兼容；部署时必须两端同时升级。若未来 v1 已发布，同类扩展需走 `ver=2` 或 `caps` 条件解析。
 
 ## 11. 安全注意事项
 

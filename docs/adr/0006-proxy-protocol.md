@@ -1,6 +1,6 @@
 # ADR-0006：PROXY protocol 定位为可选适配层
 
-- 状态：已接受（实现选型与 UDP 范围由 ADR-0015、ADR-0018 补充）
+- 状态：已接受（实现选型与 UDP 范围由 ADR-0015、ADR-0018 补充；2026-11-21 补充 UDP v2 出口）
 - 落盘日期：2026-11-19
 - 关联：ADR-0007、ADR-0015、ADR-0018
 
@@ -22,9 +22,9 @@ PROXY protocol 在项目中作为**两处可选适配层**，默认关闭，按�
 ## 后果
 
 - `srcp-proxy` crate 独立封装 v1/v2 的解析（入口）与构造（出口），可脱离传输单测。
-- **UDP 相关只能使用 PROXY v2**（协议层限制）；但 2026-11-20 起 v1 的 UDP 入口/出口均**不注入** PP，见补充 3。
+- **UDP 相关只能使用 PROXY v2**（协议层限制）：P1 的 UDP **出口**可按隧道启用 v2，每个数据报独立带 header；UDP **入口** v2 放到 P2。v1 没有标准 UDP 形式，配置为 UDP + v1 时直接失败。
 - 本地服务若启用 PROXY protocol，建议绑定在独立本地端口，避免影响内网直连。
 
 > 补充 1（ADR-0015）：入口解析必须绑定可信代理 CIDR，否则任意来源可伪造真实 IP。
 > 补充 2（ADR-0015）：`proxy-protocol-rs` 无条件依赖 Tokio，不适合放进运行时无关的 `srcp-proxy`；改用无强制运行时依赖的 `proxy-header`。
-> 补充 3（ADR-0018，2026-11-20 修订）：v1 已支持 `udp://` 目标，本地 UDP 转发成立；但 UDP 的入口与出口都**不注入 PP**（UDP LB 的 PP 语义与数据报冲突），`proxy_protocol_in/out` 只作用于 TCP。
+> 补充 3（ADR-0018，2026-11-21 修订）：v1 已支持 `udp://` 目标；UDP 出口允许 `proxy_protocol = "v2"`（默认 `off`），每个数据报 header + payload 同包，`v1` + UDP 配置失败。UDP 入口 v2 在 P2 实现，强制 `trusted_proxies`。不再使用 `proxy_protocol_in/out` 这种全局布尔命名。

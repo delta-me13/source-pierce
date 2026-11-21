@@ -1,6 +1,6 @@
 # ADR-0011：会话握手、密钥派生与帧加密
 
-- 状态：已接受（2026-11-21：握手帧 4 KiB/5 s、rekey 32 GiB、token_id 派生、HandshakeError 0x11 失败路径）
+- 状态：已接受（2026-11-21：握手帧 4 KiB/5 s、rekey 32 GiB、token_id 派生、HandshakeError 0x11 失败路径；2026-11-21 补充 P1 三层容量字段）
 - 日期：2026-11-19（2026-11-21 修订）
 - 关联：ADR-0008、ADR-0009、ADR-0012、ADR-0016、ADR-0019
 
@@ -16,10 +16,12 @@ ADR-008 只写了「每帧独立 nonce 或会话级计数器」，二选一未�
 
    ```text
    Hello    { ver, caps, required_caps, key_id(16B), token_id(16B),
-              client_nonce(32B), client_ecdh_pk(0|32B), suites, max_frame }
+              client_nonce(32B), client_ecdh_pk(0|32B), suites,
+              max_frame, stream_window, connection_window, buffer_bytes }
    HelloAck { ver, caps, required_caps, key_id(16B),
               server_nonce(32B), server_ecdh_pk(0|32B),
-              suite, max_frame, sig_s(64B) }
+              suite, max_frame, stream_window, connection_window,
+              buffer_bytes, sig_s(64B) }
    Auth     { mac_c(32B) }
    AuthAck  { status, mac_s2(32B) }
    ```
@@ -30,6 +32,12 @@ ADR-008 只写了「每帧独立 nonce 或会话级计数器」，二选一未�
    - TCP/KCP 的 `client_ecdh_pk` / `server_ecdh_pk` 必须为 32 B；QUIC 上为空（0 B），因为 QUIC 已有 TLS 1.3 ECDHE。长度用 1 字节前缀编码。
    - 握手四帧在三种传输上都是**应用层明文 + 签名/HMAC**（QUIC 上仍被 TLS 包保护包裹）；`AuthAck` 之前不得携带业务数据。
    - 握手四帧的 payload 统一 ≤4 KiB，握手超时 5 s；超限或超时直接关闭，不分配更大缓冲。
+   - **P1 三层容量字段**：`Hello`/`HelloAck` 在 `max_frame` 之后各增加 `stream_window`、`connection_window`、`buffer_bytes` 三个 `u32`（单位字节）。它们属于握手转录的一部分，被 `sig_s`/`mac_c` 覆盖；`AuthAck` 不变。
+     - `stream_window`：每流初始接收窗口，默认 256 KiB，范围 64 KiB–4 MiB，且必须 ≥ 协商后的 `max_frame`。
+     - `connection_window`：每数据连接初始接收窗口，默认 8 MiB，范围 256 KiB–64 MiB，且必须 ≥ `stream_window`。
+     - `buffer_bytes`：每客户端本地准入上限（**不是线上窗口**），默认 32 MiB，范围 1 MiB–1 GiB，且必须 ≥ `connection_window`。
+     - 双方对每个字段取 `min(客户端值, 服务端值)` 作为生效值；`max_frame` 仍取 `min`。若单边值越界，回 `HandshakeError{status=malformed}`；若各自合法但合并后不满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer_bytes`，回 `HandshakeError{status=unsupported_caps}` 并说明是容量下限不兼容。
+     - 两层窗口和 `buffer_bytes` 都按**双向独立**使用：每个方向各自有流窗口/连接窗口，接收方按生效值执行；`buffer_bytes` 由两端各自在本地执行。TCP 达到上限时停止读取；UDP 队列满时丢弃整个数据报，不占连接窗口。
 
 2. **版本与密码套件只在握手协商**，帧内不再携带 `version`（见 ADR-0012）。`Hello` 的 payload 固定以 `u16 ver` 开头，10 字节帧头也固定，服务端在解析完整握手前就能读到版本。版本不支持时回 `HandshakeError{status=bad_version, supported_versions=[...]}` 后关闭；握手阶段不使用 `GoAway`（此时还没有加密上下文）。
 
@@ -95,6 +103,7 @@ ADR-008 只写了「每帧独立 nonce 或会话级计数器」，二选一未�
 - 重密钥逻辑与帧计数需要测试覆盖边界（2^31-1 → 2^31、32 GiB）；rekey 只从 `k_dir` 派生，不恢复已删除的临时私钥。
 - TCP/KCP 的业务帧都走应用层 AEAD；QUIC 由包保护覆盖，应用层不加密。CPU 开销按传输分别统计。
 - 帧头 `flags.bit1` 的校验按传输：TCP/KCP 在 `AuthAck` 之后必须为 1；QUIC 业务帧必须为 0；握手四帧在所有传输上为 0。错配即协议错误。
+- P1 的 `Hello/HelloAck` 比 P0 多 12 字节容量字段，**P0 与 P1 不互通**。由于 v1 尚未发布，本次直接扩展同版本握手，不保留 P0 兼容；已有 P0 进程必须与 P1 同时升级。将来 v1 发布后再改握手字段，需走版本升级或 `caps` 条件解析。
 
 ## 备选方案
 
