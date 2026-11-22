@@ -846,7 +846,9 @@ async fn data_loop_inner(
             _ = shutdown.notified() => break,
             _ = connection.notify.notified() => break,
             frame = read_frame(&mut read, &mut open) => {
-                let frame = frame?;
+                let Ok(frame) = frame else {
+                    break;
+                };
                 match frame.frame_type() {
                     FrameType::Open => {
                         let open_frame = Open::decode(frame.payload())?;

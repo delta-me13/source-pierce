@@ -1072,7 +1072,9 @@ async fn data_loop(
                 }
             }
             frame = read_frame(read, open) => {
-                let frame = frame?;
+                let Ok(frame) = frame else {
+                    break Ok(());
+                };
                 last_rx = Instant::now();
                 match frame.frame_type() {
                     FrameType::OpenAck => {
