@@ -2,9 +2,10 @@
 
 内网穿透工具：公网入口 + 内网客户端，支持 TCP / UDP 隧道、连接池与 PROXY protocol。
 
-> **状态：P0 可用（Tokio + TCP）。** 身份签名、token 认证、临时 X25519、
-> 应用层 AEAD、zstd、控制连接注册、单数据连接 `Attach` 与 TCP 转发已打通。
-> 使用说明见 [P0 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
+> **状态：P1 可用（Tokio + TCP）。** 身份签名、token 认证、临时 X25519、
+> 应用层 AEAD、zstd、控制连接注册、`N/auto` 数据连接池、三层握手容量、
+> TCP 出口 PROXY protocol v1/v2 已打通。UDP/入口 PP/KCP/QUIC 仍按路线后置。
+> 使用说明见 [P1 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
 
 ## 结构
 
@@ -33,7 +34,7 @@ cargo build -p srcp-server -p srcp-client
 ./target/debug/srcp-client --config client.toml
 ```
 
-完整的配置字段、端口绑定规则与验证方式见 [P0 使用说明](docs/p0-usage.md)。
+完整的配置字段、端口绑定规则与验证方式见 [P1 使用说明](docs/p0-usage.md)。
 
 默认使用 Tokio 后端：
 
@@ -76,7 +77,7 @@ TCP/KCP 的会话密钥来自每连接临时 X25519，token 与固定身份私�
 
 ## 文档
 
-- [P0 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
+- [P1 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
 - [ADR 索引](docs/adr/README.md) — 已冻结的架构决策与状态
 - [线格式 v1](docs/protocol/wire-v1.md) — 帧头、握手、流控与 UDP
 - [架构评审 2026-11-19](docs/architecture/review-2026-11-19.md) — 缺口清单

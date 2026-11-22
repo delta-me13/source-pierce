@@ -1229,6 +1229,7 @@ async fn handle_visitor(
         .send(FrameType::Open, stream_id, open.encode()?)
         .await
     {
+        connection.remove_stream(stream_id);
         return Ok(());
     }
 
@@ -1243,10 +1244,12 @@ async fn handle_visitor(
                     Close::rst(status).encode().to_vec(),
                 )
                 .await;
+            connection.remove_stream(stream_id);
             return Ok(());
         }
         Ok(Some(StreamEvent::Close(close))) => {
             let _ = close;
+            connection.remove_stream(stream_id);
             return Ok(());
         }
         Ok(Some(_)) => {
@@ -1257,6 +1260,7 @@ async fn handle_visitor(
                     Close::rst(Status::ProtocolError).encode().to_vec(),
                 )
                 .await;
+            connection.remove_stream(stream_id);
             return Ok(());
         }
         Ok(None) | Err(_) => {
@@ -1267,6 +1271,7 @@ async fn handle_visitor(
                     Close::rst(Status::TargetTimeout).encode().to_vec(),
                 )
                 .await;
+            connection.remove_stream(stream_id);
             return Ok(());
         }
     }

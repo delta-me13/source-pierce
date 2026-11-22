@@ -1,9 +1,11 @@
-# P0 使用说明（Tokio + TCP）
+# P1 使用说明（Tokio + TCP）
 
-- 状态：P0 可用，2026-11-21
+- 状态：P1 可用，2026-11-23
 - 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD、zstd、
-  控制连接注册、单数据连接 `Attach`、公网 TCP 端口到内网目标的转发
-- 未包含：连接池、UDP、PROXY protocol、QUIC/KCP、Compio、断线重连
+  控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol
+- 未包含：UDP 转发、入口 PROXY 解析、QUIC/KCP、Compio 运行时、控制面高可用
+
+> 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P1 更新。
 
 ## 1. 构建
 
@@ -12,7 +14,7 @@ cargo build -p srcp-server -p srcp-client
 cargo test --workspace
 ```
 
-默认启用 Tokio 后端。Compio 构建目前只保留骨架，P0 运行时会明确提示暂不支持。
+默认启用 Tokio 后端。Compio 构建目前只保留骨架，P1 运行时会明确提示暂不支持。
 
 ## 2. 生成身份密钥与 token
 
@@ -35,6 +37,9 @@ cargo test --workspace
 ```toml
 [server]
 public_listen = "0.0.0.0"          # 公网隧道端口的默认绑定地址
+stream_window_bytes = 262144       # 64 KiB–4 MiB
+connection_window_bytes = 8388608  # 256 KiB–64 MiB
+max_client_buffer_bytes = 33554432 # 1 MiB–1 GiB
 
 [[server.identity]]
 id = "k1"
@@ -54,6 +59,9 @@ user = "alice"
 name = "ssh"
 proto = "tcp"
 remote_port = 2222                 # 公网端口，服务端启动时预绑定
+
+[server.pool]
+max_data_connections_per_client = 16   # 1..=64
 ```
 
 规则：
@@ -63,7 +71,9 @@ remote_port = 2222                 # 公网端口，服务端启动时预绑定
 - token 的 `identity` 必须引用存在的 identity 别名；
 - 隧道必须同时存在于 `[[server.tunnel]]` 与 token 的 `users[]` 中；
 - 多个 identity 可复用同一个 `listen_tcp`，按 `Hello.key_id` 选择身份；
-- P0 出现 `listen_kcp` / `listen_quic` 会直接报错，避免“配置了但没生效”。
+- 三层容量必须满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer`；
+  最终生效值逐项取客户端/服务端的较小值；
+- P1 出现 `listen_kcp` / `listen_quic` 会直接报错。
 
 ## 4. 客户端配置
 
@@ -72,18 +82,38 @@ remote_port = 2222                 # 公网端口，服务端启动时预绑定
 server = "203.0.113.10:7000"
 server_public_key = "keys/server-k1.pub"
 token = "base64:..."
-data_connections = 1              # P0 只支持 1
+data_connections = 4              # 1..=64，或 "auto"
 max_frame = 16384                 # 1 KiB–64 KiB，最终取双方较小值
+stream_window_bytes = 262144
+connection_window_bytes = 8388608
+max_buffer_bytes = 33554432
 zstd = true
+
+[client.pool]                     # 仅 data_connections = "auto" 时参与扩缩
+min = 1
+max = 8
+scale_up_streams = 64
+scale_up_queue_bytes = 4194304
+scale_down_streams = 16
+scale_down_idle_secs = 60
+scale_cooldown_secs = 10
 
 [[client.tunnel]]
 user = "alice"
 name = "ssh"
 target = "127.0.0.1:22"           # 也接受 tcp://127.0.0.1:22
+proxy_protocol = "off"            # off | v1 | v2
 ```
 
-客户端不配置 `token_id`、`client_id`、证书或 CA：`token_id` 由 secret 计算，
-`client_id` 由服务端 token 决定。
+- `data_connections` 会被服务端 `max_data_connections_per_client` 收敛；
+  超出时客户端告警并使用服务端上限。
+- `proxy_protocol` 是**每隧道**配置，默认 `off`。TCP 支持 v1/v2；
+  UDP 只允许 `off`/`v2`（UDP 转发本身在 P2，当前 TCP 阶段 v1/v2 均可用）。
+- 开启 PP 后，客户端在连接本地目标成功后、首条业务数据前写入一次 header；
+  source 是访客地址，destination 是服务端下发的 `dst_addr`。
+- `dst_addr` 是 best-effort：直连 + 具体 `bind` 时准确；通配绑定时可能是
+  `0.0.0.0`/`::`；NAT/反代后是 NAT 后的地址。精确目的地址依赖 P2 入口 PP。
+- 需要 UDP 的具体目的 IP 时，把 `bind` 配成具体地址；没有 `public_addr` 配置项。
 
 ## 5. 启动与验证
 
@@ -92,34 +122,34 @@ target = "127.0.0.1:22"           # 也接受 tcp://127.0.0.1:22
 ./target/debug/srcp-client --config client.toml
 
 # 另一个终端
-ssh -p 2222 alice@203.0.113.10
+curl -v http://203.0.113.10:2222/
 ```
 
-也可以用 `nc` / PowerShell `Test-NetConnection` 验证端口连通。服务端启动时会
-先绑定全部 `[[server.tunnel]]` 端口；客户端注册前，公网连接会被立即丢弃并计数
-（P0 日志只打印控制/数据连接，尚未做指标）。
+服务端启动时会先绑定全部 `[[server.tunnel]]` 端口；客户端注册前，公网连接会被
+立即丢弃。客户端注册后，服务端按“活跃流最少 + 轮询”把新流分配到池中的连接。
 
-## 6. P0 已实现的协议点
+## 6. P1 已实现的协议点
 
-- `Hello/HelloAck/Auth/AuthAck`，ECDSA P-256 签名、token HMAC、HandshakeError；
-- TCP 业务帧应用层 AEAD（AES-256-GCM / ChaCha20-Poly1305，按 CPU 选默认）；
-- 临时 X25519、HKDF 方向密钥、nonce `epoch||counter`、2^31 帧 / 32 GiB 重密钥；
-- `FrameDecoder` 的 10 字节帧头、严格 flags/stream_id/长度校验；
-- zstd 协商与有界压缩/解压；未协商 zstd 时出现压缩位即协议错误；
-- 控制连接 `Register`（含分批、幂等、每客户端 128 条上限）；
-- 单数据连接 `Attach`、`Open`、`OpenAck`、`Data`、`Close`、`Ping/Pong`、`GoAway`；
-- 流级 256 KiB 初始窗口、`WindowUpdate`、半关闭 `FIN` 与 `RST`；
-- 服务端公网 TCP 预绑定、客户端目标拨号与双向中继。
+- `Hello/HelloAck` 增加 `stream_window`、`connection_window`、`buffer_bytes`，
+  逐项取 `min` 并校验 `max_frame ≤ stream ≤ connection ≤ buffer`；
+- 控制连接 `Register`（分批、幂等、每客户端 128 条上限）；
+- 数据连接池：固定 `N` 或 `auto`，每连接独立握手 + `Attach`；
+- `attach_token` 为控制连接生命周期内的并发配额，连接关闭释放槽；
+- 服务端按活跃流最少 + 轮询分配流；单连接故障只影响其上的流；
+- 流级与连接级 `WindowUpdate`，三层容量握手；
+- 缩容 `GoAway{scale_down}`：服务端停止分配新流，排空或 30 s 后关闭；
+- TCP 出口 PROXY protocol v1/v2（`proxy-header`，运行时无关）；
+- 服务端 `dst_addr` 默认取 accepted `local_addr()`，UDP 时代取 socket local。
 
-## 7. P0 明确限制
+## 7. P1 明确限制
 
-- 只有 TCP；UDP/QUIC/KCP/PROXY protocol 未实现；
-- 只有一条数据连接；连接池与 `auto` 在 P1；客户端配置 `data_connections` 必须为 1；
-- 仅实现流级窗口；连接级 8 MiB 窗口、流空闲超时、每客户端 32 MiB 本地准入
-  尚未接入，P1/P2 补齐；
-- 客户端不做断线重连；控制连接断开后需手动重启；
+- 只有 TCP；UDP/QUIC/KCP 未实现，UDP 的 v2 PP 代码已在 `srcp-proxy` 中准备好；
+- 入口 PROXY 解析（含 `trusted_proxies`）在 P2；
+- `buffer_bytes` 已参与握手协商并下发，当前主要执行流/连接窗口；
+  跨连接本地准入的精确记账在 P2 补齐；
+- 客户端断线重连是“池内单连接重连”，控制连接断开仍需重启客户端；
 - 没有指标/管理面；日志为 stderr 文本；
-- Compio 构建可编译但不能运行 P0 服务端/客户端，运行时从 P5 开始。
+- Compio 构建可编译但不能运行 P1 服务端/客户端，运行时从 P5 开始。
 
 ## 8. 安全注意
 
@@ -129,5 +159,5 @@ ssh -p 2222 alice@203.0.113.10
 - token 或身份私钥泄露都不能解密历史 TCP/KCP 流量（会话密钥来自临时 X25519），
   但 token 泄露可冒充客户端、私钥泄露可冒充服务端，需轮换/吊销；
 - `HandshakeError` 不签名、不加密，仅用于诊断；客户端不得据此做安全判断或自动降级；
-- P0 没有入口 PROXY 解析，不要把它直接暴露在不受信任的反向代理后面并相信
+- P1 没有入口 PROXY 解析，不要把它直接暴露在不受信任的反向代理后面并相信
   `X-Forwarded-For`。

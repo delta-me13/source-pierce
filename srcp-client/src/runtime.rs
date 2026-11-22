@@ -66,6 +66,7 @@ async fn serve(config: Config) -> Result<()> {
         notify: Arc::new(Notify::new()),
         max_frame,
         draining: AtomicBool::new(false),
+        active_streams: Arc::new(AtomicU32::new(0)),
     });
     let _control_writer = srcp_transport::spawn_connection(writer_task(
         control_write,
@@ -185,6 +186,7 @@ struct Connection {
     notify: Arc<Notify>,
     max_frame: u32,
     draining: AtomicBool,
+    active_streams: Arc<AtomicU32>,
 }
 
 impl Connection {
@@ -351,11 +353,10 @@ async fn serve_inner(
                 };
             }
             _ = scale_tick.tick(), if auto => {
-                let live = pool.len().max(1) as u32;
                 let active = stats.active_streams.load(Ordering::Relaxed);
-                let average = active / live;
+                let peak = pool_state.max_active_streams();
                 let _queue_hint = config.pool.scale_up_queue_bytes;
-                if average >= config.pool.scale_up_streams && desired < max_desired {
+                if peak >= config.pool.scale_up_streams && desired < max_desired {
                     desired += 1;
                     low_since = None;
                     spawn_data_task(
@@ -369,10 +370,15 @@ async fn serve_inner(
                         false,
                     );
                     println!("连接池扩容到 {desired} 条（活跃流 {active}）");
-                } else if average <= config.pool.scale_down_streams && desired > min_desired {
+                } else if desired > min_desired
+                    && pool_state
+                        .pick_draining_candidate(config.pool.scale_down_streams)
+                        .is_some()
+                {
                     let since = low_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= config.pool.scale_down_idle
-                        && let Some(connection) = pool_state.pick_draining_candidate()
+                        && let Some(connection) =
+                            pool_state.pick_draining_candidate(config.pool.scale_down_streams)
                     {
                         connection.draining.store(true, Ordering::Relaxed);
                         let goaway = srcp_core::session::GoAway {
@@ -467,12 +473,14 @@ async fn run_data_connection(
     let (data_tx, data_rx) = mpsc::channel(256);
     let data_closed = Arc::new(AtomicBool::new(false));
     let data_notify = Arc::new(Notify::new());
+    let active_streams = Arc::new(AtomicU32::new(0));
     let data_connection = Arc::new(Connection {
         tx: data_tx,
         closed: data_closed.clone(),
         notify: data_notify.clone(),
         max_frame: data_max,
         draining: AtomicBool::new(false),
+        active_streams: active_streams.clone(),
     });
     let _data_writer = srcp_transport::spawn_connection(writer_task(
         data_write,
@@ -502,6 +510,7 @@ async fn run_data_connection(
         established.stream_window,
         established.connection_window,
         stats,
+        active_streams,
     )
     .await;
     pool_state.unregister(&data_connection);
@@ -693,14 +702,26 @@ impl PoolState {
             .retain(|candidate| !Arc::ptr_eq(candidate, connection));
     }
 
-    fn pick_draining_candidate(&self) -> Option<Arc<Connection>> {
+    fn max_active_streams(&self) -> u32 {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .iter()
+            .map(|connection| connection.active_streams.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn pick_draining_candidate(&self, max_active: u32) -> Option<Arc<Connection>> {
         let connections = self.connections.lock().expect("connections 锁");
         connections
             .iter()
-            .find(|connection| {
+            .filter(|connection| {
                 !connection.draining.load(Ordering::Relaxed)
                     && !connection.closed.load(Ordering::Relaxed)
+                    && connection.active_streams.load(Ordering::Relaxed) <= max_active
             })
+            .min_by_key(|connection| connection.active_streams.load(Ordering::Relaxed))
             .cloned()
     }
 }
@@ -713,6 +734,7 @@ struct DataConnection {
     connection_max: u32,
     window_notify: Notify,
     stats: Arc<PoolStats>,
+    active_streams: Arc<AtomicU32>,
 }
 
 impl DataConnection {
@@ -744,6 +766,7 @@ impl DataConnection {
         streams.insert(stream_id, tx);
         drop(streams);
         self.stats.active_streams.fetch_add(1, Ordering::Relaxed);
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -751,6 +774,7 @@ impl DataConnection {
         let removed = self.streams.lock().expect("streams 锁").remove(&stream_id);
         if removed.is_some() {
             self.stats.active_streams.fetch_sub(1, Ordering::Relaxed);
+            self.active_streams.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -765,6 +789,7 @@ impl DataConnection {
             self.stats
                 .active_streams
                 .fetch_sub(count, Ordering::Relaxed);
+            self.active_streams.fetch_sub(count, Ordering::Relaxed);
         }
     }
 }
@@ -779,6 +804,7 @@ async fn data_loop(
     stream_window: u32,
     connection_window: u32,
     stats: Arc<PoolStats>,
+    active_streams: Arc<AtomicU32>,
 ) -> Result<()> {
     let data = Arc::new(DataConnection {
         connection: connection.clone(),
@@ -788,6 +814,7 @@ async fn data_loop(
         connection_max: MAX_CONNECTION_WINDOW,
         window_notify: Notify::new(),
         stats,
+        active_streams,
     });
     let result = data_loop_inner(
         config,
@@ -872,14 +899,15 @@ async fn data_loop_inner(
                     }
                     FrameType::Close => {
                         let close = Close::decode(frame.payload())?;
-                        let tx = {
-                            let mut streams = data.streams.lock().expect("streams 锁");
-                            if close.is_rst() {
-                                streams.remove(&frame.stream_id())
-                            } else {
-                                streams.get(&frame.stream_id()).cloned()
-                            }
-                        };
+                        let tx = data
+                            .streams
+                            .lock()
+                            .expect("streams 锁")
+                            .get(&frame.stream_id())
+                            .cloned();
+                        if close.is_rst() {
+                            data.remove_stream(frame.stream_id());
+                        }
                         if let Some(tx) = tx {
                             let _ = tx.try_send(StreamEvent::Close(close));
                         }
