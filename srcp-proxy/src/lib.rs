@@ -90,16 +90,15 @@ pub fn encode(
 /// 构造 v1 头（仅 TCP）。
 pub fn encode_v1(source: SocketAddr, destination: SocketAddr, out: &mut Vec<u8>) -> Result<()> {
     let start = out.len();
-    let header = proxy_header::ProxyHeader::with_address(ProxiedAddress::stream(source, destination));
+    let header =
+        proxy_header::ProxyHeader::with_address(ProxiedAddress::stream(source, destination));
     if let Err(error) = header.encode_v1(out) {
         out.truncate(start);
         return Err(map_encode_error(error));
     }
     if out.len() - start > v1::MAX_LEN {
         out.truncate(start);
-        return Err(Error::TooLong {
-            limit: v1::MAX_LEN,
-        });
+        return Err(Error::TooLong { limit: v1::MAX_LEN });
     }
     Ok(())
 }
@@ -149,7 +148,8 @@ pub fn parse(buf: &[u8], version: ProxyProtocol) -> Result<ProxyInfo> {
         },
     };
 
-    let (header, header_len) = proxy_header::ProxyHeader::parse(buf, config).map_err(map_parse_error)?;
+    let (header, header_len) =
+        proxy_header::ProxyHeader::parse(buf, config).map_err(map_parse_error)?;
     if header_len > MAX_HEADER_LEN {
         return Err(Error::TooLong {
             limit: MAX_HEADER_LEN,
@@ -179,9 +179,7 @@ pub fn v2_udp_max_payload(source_is_ipv4: bool, udp_max_datagram: usize) -> usiz
 fn map_encode_error(error: proxy_header::Error) -> Error {
     match error {
         proxy_header::Error::V1UnsupportedProtocol => Error::Malformed("PROXY v1 不支持 UDP"),
-        proxy_header::Error::AddressFamilyMismatch => {
-            Error::Malformed("PROXY 源/目的地址族不一致")
-        }
+        proxy_header::Error::AddressFamilyMismatch => Error::Malformed("PROXY 源/目的地址族不一致"),
         proxy_header::Error::HeaderTooBig => Error::TooLong {
             limit: MAX_HEADER_LEN,
         },
@@ -201,9 +199,7 @@ fn map_parse_error(error: proxy_header::Error) -> Error {
             need: MAX_HEADER_LEN,
             got: 0,
         },
-        proxy_header::Error::AddressFamilyMismatch => {
-            Error::Malformed("PROXY 源/目的地址族不一致")
-        }
+        proxy_header::Error::AddressFamilyMismatch => Error::Malformed("PROXY 源/目的地址族不一致"),
         proxy_header::Error::HeaderTooBig => Error::TooLong {
             limit: MAX_HEADER_LEN,
         },
@@ -255,7 +251,16 @@ mod tests {
     fn v2_tcp_and_udp_roundtrip() {
         for (source, destination) in [
             (v4([192, 0, 2, 1], 56324), v4([198, 51, 100, 7], 443)),
-            (v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 56324), v6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], 443)),
+            (
+                v6(
+                    [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    56324,
+                ),
+                v6(
+                    [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    443,
+                ),
+            ),
         ] {
             for protocol in [Protocol::Stream, Protocol::Datagram] {
                 let mut buf = Vec::new();
@@ -290,7 +295,16 @@ mod tests {
         let source = v4([192, 0, 2, 1], 1);
         let destination = v4([198, 51, 100, 7], 2);
         let mut buf = Vec::new();
-        assert!(encode(ProxyProtocol::V1, Protocol::Datagram, source, destination, &mut buf).is_err());
+        assert!(
+            encode(
+                ProxyProtocol::V1,
+                Protocol::Datagram,
+                source,
+                destination,
+                &mut buf
+            )
+            .is_err()
+        );
     }
 
     #[test]

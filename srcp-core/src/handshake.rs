@@ -356,9 +356,7 @@ impl HandshakeError {
             Error::UnsupportedVersion { .. } => Status::BadVersion,
             Error::BadMac => Status::BadMac,
             Error::NoCommonSuite => Status::NoSuite,
-            Error::UnsupportedCaps { .. } | Error::UnsupportedLimits(_) => {
-                Status::UnsupportedCaps
-            }
+            Error::UnsupportedCaps { .. } | Error::UnsupportedLimits(_) => Status::UnsupportedCaps,
             Error::UnknownIdentity | Error::UnknownToken | Error::IdentityMismatch => {
                 Status::Unauthorized
             }

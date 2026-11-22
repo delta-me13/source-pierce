@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -12,6 +13,7 @@ use serde::Deserialize;
 use srcp_core::crypto::{PublicKey, TokenSecret};
 use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW};
 use srcp_core::session::validate_identifier;
+use srcp_proxy::ProxyProtocol;
 
 #[derive(Debug, Deserialize)]
 struct RawConfig {
@@ -37,6 +39,68 @@ struct RawClient {
     zstd: bool,
     #[serde(default)]
     tunnel: Vec<RawTunnel>,
+    #[serde(default)]
+    pool: RawPool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPool {
+    #[serde(default = "default_pool_min")]
+    min: u16,
+    #[serde(default = "default_pool_max")]
+    max: u16,
+    #[serde(default = "default_scale_up_streams")]
+    scale_up_streams: u32,
+    #[serde(default = "default_scale_up_queue_bytes")]
+    scale_up_queue_bytes: u64,
+    #[serde(default = "default_scale_down_streams")]
+    scale_down_streams: u32,
+    #[serde(default = "default_scale_down_idle_secs")]
+    scale_down_idle_secs: u64,
+    #[serde(default = "default_scale_cooldown_secs")]
+    scale_cooldown_secs: u64,
+}
+
+impl Default for RawPool {
+    fn default() -> Self {
+        Self {
+            min: default_pool_min(),
+            max: default_pool_max(),
+            scale_up_streams: default_scale_up_streams(),
+            scale_up_queue_bytes: default_scale_up_queue_bytes(),
+            scale_down_streams: default_scale_down_streams(),
+            scale_down_idle_secs: default_scale_down_idle_secs(),
+            scale_cooldown_secs: default_scale_cooldown_secs(),
+        }
+    }
+}
+
+fn default_pool_min() -> u16 {
+    1
+}
+
+fn default_pool_max() -> u16 {
+    8
+}
+
+fn default_scale_up_streams() -> u32 {
+    64
+}
+
+fn default_scale_up_queue_bytes() -> u64 {
+    4 * 1024 * 1024
+}
+
+fn default_scale_down_streams() -> u32 {
+    16
+}
+
+fn default_scale_down_idle_secs() -> u64 {
+    60
+}
+
+fn default_scale_cooldown_secs() -> u64 {
+    10
 }
 
 fn default_max_frame() -> u32 {
@@ -65,6 +129,12 @@ struct RawTunnel {
     user: String,
     name: String,
     target: String,
+    #[serde(default = "default_proxy_protocol")]
+    proxy_protocol: String,
+}
+
+fn default_proxy_protocol() -> String {
+    "off".to_owned()
 }
 
 fn default_user() -> String {
@@ -80,6 +150,36 @@ pub struct Tunnel {
     pub name: String,
     /// 内网目标地址。
     pub target: SocketAddr,
+    /// 出口 PROXY protocol 版本。
+    pub proxy_protocol: ProxyProtocol,
+}
+
+/// 数据连接数量策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataConnections {
+    /// 固定 N 条。
+    Fixed(u16),
+    /// 按负载在 `[min, max]` 内扩缩。
+    Auto,
+}
+
+/// 自动扩缩参数。
+#[derive(Debug, Clone, Copy)]
+pub struct PoolConfig {
+    /// 池下限。
+    pub min: u16,
+    /// 池上限。
+    pub max: u16,
+    /// 单连接活跃流达到该值触发扩容。
+    pub scale_up_streams: u32,
+    /// 单连接待发送字节达到该值触发扩容。
+    pub scale_up_queue_bytes: u64,
+    /// 单连接活跃流低于该值触发缩容。
+    pub scale_down_streams: u32,
+    /// 缩容空闲持续时间。
+    pub scale_down_idle: Duration,
+    /// 两次扩缩之间的冷却。
+    pub scale_cooldown: Duration,
 }
 
 /// 加载后的客户端配置。
@@ -92,8 +192,10 @@ pub struct Config {
     pub token: TokenSecret,
     /// 隧道。
     pub tunnels: Vec<Tunnel>,
-    /// 数据连接数；P0 固定 1。
-    pub data_connections: u16,
+    /// 数据连接数量策略。
+    pub data_connections: DataConnections,
+    /// 自动扩缩参数。
+    pub pool: PoolConfig,
     /// 业务帧上限。
     pub max_frame: u32,
     /// 每流初始接收窗口。
@@ -168,24 +270,41 @@ impl Config {
             }
             let target = parse_target(&tunnel.target)
                 .with_context(|| format!("解析 target 失败：{}", tunnel.target))?;
+            let proxy_protocol = tunnel
+                .proxy_protocol
+                .parse::<ProxyProtocol>()
+                .with_context(|| {
+                    format!(
+                        "client.tunnel.proxy_protocol 非法：{}（可选 off / v1 / v2）",
+                        tunnel.proxy_protocol
+                    )
+                })?;
             tunnels.push(Tunnel {
                 user: tunnel.user,
                 name: tunnel.name,
                 target,
+                proxy_protocol,
             });
         }
 
         let data_connections = match raw.data_connections {
-            None => 1,
-            Some(toml::Value::Integer(1)) => 1,
+            None => DataConnections::Fixed(1),
+            Some(toml::Value::Integer(value)) if (1i64..=64).contains(&value) => {
+                DataConnections::Fixed(value as u16)
+            }
             Some(toml::Value::Integer(value)) => {
-                bail!("P0 只支持 data_connections = 1（配置为 {value}），连接池在 P1 接入")
+                bail!("data_connections 必须是 1..=64（配置为 {value}）")
             }
-            Some(toml::Value::String(value)) if value == "auto" => {
-                bail!("P0 不支持 data_connections = \"auto\"，连接池在 P1 接入")
-            }
-            Some(_) => bail!("data_connections 必须是整数 1"),
+            Some(toml::Value::String(value)) if value == "auto" => DataConnections::Auto,
+            Some(_) => bail!("data_connections 必须是整数 1..=64 或 \"auto\""),
         };
+
+        if raw.pool.min == 0 || raw.pool.max == 0 || raw.pool.min > raw.pool.max {
+            bail!("client.pool 必须满足 1 ≤ min ≤ max");
+        }
+        if raw.pool.scale_down_streams >= raw.pool.scale_up_streams {
+            bail!("client.pool.scale_down_streams 必须小于 scale_up_streams");
+        }
 
         if !(1024..=64 * 1024).contains(&raw.max_frame) {
             bail!("client.max_frame 必须在 1 KiB–64 KiB");
@@ -204,6 +323,15 @@ impl Config {
             token,
             tunnels,
             data_connections,
+            pool: PoolConfig {
+                min: raw.pool.min,
+                max: raw.pool.max,
+                scale_up_streams: raw.pool.scale_up_streams,
+                scale_up_queue_bytes: raw.pool.scale_up_queue_bytes,
+                scale_down_streams: raw.pool.scale_down_streams,
+                scale_down_idle: Duration::from_secs(raw.pool.scale_down_idle_secs),
+                scale_cooldown: Duration::from_secs(raw.pool.scale_cooldown_secs),
+            },
             max_frame: raw.max_frame,
             stream_window: raw.stream_window_bytes,
             connection_window: raw.connection_window_bytes,

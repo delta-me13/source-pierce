@@ -62,9 +62,7 @@ impl FlowLimits {
             return Err(Error::Malformed("stream_window 必须在 64 KiB–4 MiB"));
         }
         if !(MIN_CONNECTION_WINDOW..=MAX_CONNECTION_WINDOW).contains(&self.connection_window) {
-            return Err(Error::Malformed(
-                "connection_window 必须在 256 KiB–64 MiB",
-            ));
+            return Err(Error::Malformed("connection_window 必须在 256 KiB–64 MiB"));
         }
         if !(MIN_BUFFER_BYTES..=MAX_BUFFER_BYTES).contains(&self.buffer_bytes) {
             return Err(Error::Malformed("buffer_bytes 必须在 1 MiB–1 GiB"));

@@ -13,9 +13,7 @@ use base64::Engine as _;
 use ring::rand::SystemRandom;
 use serde::Deserialize;
 use srcp_core::crypto::{IdentityKey, MAX_MAX_FRAME, PublicKey, TokenSecret, hex_lower};
-use srcp_core::flow::{
-    CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW,
-};
+use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW};
 use srcp_core::session::validate_identifier;
 use srcp_core::wire::Proto;
 
@@ -414,8 +412,8 @@ impl Config {
             });
         }
 
-        if raw.pool.max_data_connections_per_client == 0 {
-            bail!("server.pool.max_data_connections_per_client 必须 ≥1");
+        if !(1..=64).contains(&raw.pool.max_data_connections_per_client) {
+            bail!("server.pool.max_data_connections_per_client 必须在 1..=64");
         }
 
         Ok(Self {

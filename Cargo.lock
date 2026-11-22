@@ -762,6 +762,7 @@ dependencies = [
  "ring",
  "serde",
  "srcp-core",
+ "srcp-proxy",
  "srcp-transport",
  "tokio",
  "toml",

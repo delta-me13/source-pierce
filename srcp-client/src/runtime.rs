@@ -1,14 +1,15 @@
 //! P0 客户端运行时：控制连接注册、单数据连接与 TCP 目标转发。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use ring::rand::{SecureRandom, SystemRandom};
 use srcp_core::crypto::AeadAlgorithm;
-use srcp_core::flow::{Close, MAX_STREAM_WINDOW, STREAM_WINDOW, decode_window_update};
+use srcp_core::flow::{Close, MAX_CONNECTION_WINDOW, MAX_STREAM_WINDOW, decode_window_update};
 use srcp_core::frame::{Frame, FrameType, Transport};
 use srcp_core::handshake::{
     ClientConfig, ClientEstablished, ClientHandshake, MAX_HANDSHAKE_PAYLOAD,
@@ -25,7 +26,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{interval, timeout};
 
-use crate::config::Config;
+use srcp_proxy::Protocol as ProxyKind;
+
+use crate::config::{Config, DataConnections};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,6 +65,7 @@ async fn serve(config: Config) -> Result<()> {
         closed: Arc::new(AtomicBool::new(false)),
         notify: Arc::new(Notify::new()),
         max_frame,
+        draining: AtomicBool::new(false),
     });
     let _control_writer = srcp_transport::spawn_connection(writer_task(
         control_write,
@@ -180,6 +184,7 @@ struct Connection {
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
     max_frame: u32,
+    draining: AtomicBool,
 }
 
 impl Connection {
@@ -296,14 +301,167 @@ async fn serve_inner(
         config.tunnels.len()
     );
 
-    let control_task = tokio::spawn(control_loop(
+    let mut control_task = tokio::spawn(control_loop(
         control_read,
         control_open,
         control.clone(),
         shutdown.clone(),
     ));
 
-    let (_, data_cipher, data_read, data_write) = connect_handshake(&config).await?;
+    let requested = match config.data_connections {
+        DataConnections::Fixed(value) => value,
+        DataConnections::Auto => config.pool.min.max(1),
+    };
+    let cap = max_data_connections.max(1);
+    let mut desired = requested.min(cap).max(1);
+    let auto = matches!(config.data_connections, DataConnections::Auto);
+    let min_desired = config.pool.min.max(1).min(cap);
+    let max_desired = config.pool.max.max(min_desired).min(cap);
+    let mut low_since: Option<Instant> = None;
+    let mut scale_tick = interval(config.pool.scale_cooldown.max(Duration::from_secs(1)));
+    scale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    if requested > cap {
+        eprintln!("data_connections={requested} 超过服务端上限 {cap}，实际使用 {desired} 条");
+    }
+
+    let pool_state = Arc::new(PoolState::default());
+    let stats = pool_state.stats.clone();
+    let mut pool = tokio::task::JoinSet::new();
+    for _ in 0..desired {
+        spawn_data_task(
+            &mut pool,
+            config.clone(),
+            session_id,
+            attach_token,
+            shutdown.clone(),
+            stats.clone(),
+            pool_state.clone(),
+            false,
+        );
+    }
+
+    let outcome = loop {
+        tokio::select! {
+            _ = shutdown.notified() => break Ok(()),
+            result = &mut control_task => {
+                break match result {
+                    Ok(Ok(())) => Err(anyhow::anyhow!("控制连接已关闭")),
+                    Ok(Err(error)) => Err(error),
+                    Err(error) => Err(anyhow::anyhow!("控制任务异常：{error}")),
+                };
+            }
+            _ = scale_tick.tick(), if auto => {
+                let live = pool.len().max(1) as u32;
+                let active = stats.active_streams.load(Ordering::Relaxed);
+                let average = active / live;
+                let _queue_hint = config.pool.scale_up_queue_bytes;
+                if average >= config.pool.scale_up_streams && desired < max_desired {
+                    desired += 1;
+                    low_since = None;
+                    spawn_data_task(
+                        &mut pool,
+                        config.clone(),
+                        session_id,
+                        attach_token,
+                        shutdown.clone(),
+                        stats.clone(),
+                        pool_state.clone(),
+                        false,
+                    );
+                    println!("连接池扩容到 {desired} 条（活跃流 {active}）");
+                } else if average <= config.pool.scale_down_streams && desired > min_desired {
+                    let since = low_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= config.pool.scale_down_idle
+                        && let Some(connection) = pool_state.pick_draining_candidate()
+                    {
+                        connection.draining.store(true, Ordering::Relaxed);
+                        let goaway = srcp_core::session::GoAway {
+                            code: GoAwayCode::ScaleDown,
+                            reason: "连接池缩容".to_owned(),
+                        };
+                        if let Ok(frame) = goaway.to_frame() {
+                            connection.try_send(
+                                FrameType::GoAway,
+                                0,
+                                frame.payload().to_vec(),
+                            );
+                        }
+                        desired -= 1;
+                        low_since = None;
+                        println!("连接池缩容到 {desired} 条（活跃流 {active}）");
+                    }
+                } else {
+                    low_since = None;
+                }
+            }
+            joined = pool.join_next() => {
+                if joined.is_none() {
+                    break Err(anyhow::anyhow!("数据连接池已空"));
+                }
+                if let Some(Err(error)) = joined {
+                    eprintln!("数据连接任务异常：{error}");
+                }
+                while pool.len() < usize::from(desired) {
+                    spawn_data_task(
+                        &mut pool,
+                        config.clone(),
+                        session_id,
+                        attach_token,
+                        shutdown.clone(),
+                        stats.clone(),
+                        pool_state.clone(),
+                        true,
+                    );
+                }
+            }
+        }
+    };
+
+    shutdown.notify_waiters();
+    control_task.abort();
+    pool.abort_all();
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_data_task(
+    pool: &mut tokio::task::JoinSet<()>,
+    config: Arc<Config>,
+    session_id: u64,
+    attach_token: [u8; 16],
+    shutdown: Arc<Notify>,
+    stats: Arc<PoolStats>,
+    pool_state: Arc<PoolState>,
+    delay: bool,
+) {
+    pool.spawn(async move {
+        if delay {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if let Err(error) = run_data_connection(
+            config,
+            session_id,
+            attach_token,
+            shutdown,
+            stats,
+            pool_state,
+        )
+        .await
+        {
+            eprintln!("数据连接结束：{error:#}");
+        }
+    });
+}
+
+async fn run_data_connection(
+    config: Arc<Config>,
+    session_id: u64,
+    attach_token: [u8; 16],
+    shutdown: Arc<Notify>,
+    stats: Arc<PoolStats>,
+    pool_state: Arc<PoolState>,
+) -> Result<()> {
+    let (established, data_cipher, data_read, data_write) = connect_handshake(&config).await?;
     let (data_seal, data_open) = data_cipher.split();
     let data_max = data_open.max_frame();
     let (data_tx, data_rx) = mpsc::channel(256);
@@ -314,6 +472,7 @@ async fn serve_inner(
         closed: data_closed.clone(),
         notify: data_notify.clone(),
         max_frame: data_max,
+        draining: AtomicBool::new(false),
     });
     let _data_writer = srcp_transport::spawn_connection(writer_task(
         data_write,
@@ -332,37 +491,21 @@ async fn serve_inner(
     {
         bail!("发送 Attach 失败");
     }
+    pool_state.register(data_connection.clone());
 
-    let data_config = config.clone();
-    let data_shutdown = shutdown.clone();
-    let data = async move {
-        data_loop(
-            data_config,
-            data_connection,
-            data_read,
-            data_open,
-            data_shutdown,
-        )
-        .await
-    };
-
-    let mut control_task = control_task;
-    tokio::select! {
-        result = &mut control_task => {
-            shutdown.notify_waiters();
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => Err(anyhow::anyhow!("控制任务异常：{error}")),
-            };
-            result?;
-            bail!("控制连接已关闭")
-        }
-        result = data => {
-            shutdown.notify_waiters();
-            control_task.abort();
-            result
-        }
-    }
+    let result = data_loop(
+        config,
+        data_connection.clone(),
+        data_read,
+        data_open,
+        shutdown,
+        established.stream_window,
+        established.connection_window,
+        stats,
+    )
+    .await;
+    pool_state.unregister(&data_connection);
+    result
 }
 
 async fn register_all(
@@ -524,43 +667,127 @@ enum StreamEvent {
     Closed,
 }
 
+#[derive(Default)]
+struct PoolStats {
+    active_streams: AtomicU32,
+}
+
+#[derive(Default)]
+struct PoolState {
+    stats: Arc<PoolStats>,
+    connections: Mutex<Vec<Arc<Connection>>>,
+}
+
+impl PoolState {
+    fn register(&self, connection: Arc<Connection>) {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .push(connection);
+    }
+
+    fn unregister(&self, connection: &Arc<Connection>) {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .retain(|candidate| !Arc::ptr_eq(candidate, connection));
+    }
+
+    fn pick_draining_candidate(&self) -> Option<Arc<Connection>> {
+        let connections = self.connections.lock().expect("connections 锁");
+        connections
+            .iter()
+            .find(|connection| {
+                !connection.draining.load(Ordering::Relaxed)
+                    && !connection.closed.load(Ordering::Relaxed)
+            })
+            .cloned()
+    }
+}
+
 struct DataConnection {
     connection: Arc<Connection>,
     streams: Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>,
+    stream_window: u32,
+    connection_send: Mutex<u32>,
+    connection_max: u32,
+    window_notify: Notify,
+    stats: Arc<PoolStats>,
 }
 
 impl DataConnection {
+    fn connection_available(&self) -> u32 {
+        *self.connection_send.lock().expect("connection_send 锁")
+    }
+
+    fn try_take_connection(&self, amount: u32) -> bool {
+        let mut window = self.connection_send.lock().expect("connection_send 锁");
+        if *window < amount {
+            return false;
+        }
+        *window -= amount;
+        true
+    }
+
+    fn grant_connection(&self, delta: u32) {
+        let mut window = self.connection_send.lock().expect("connection_send 锁");
+        *window = window.saturating_add(delta).min(self.connection_max);
+        drop(window);
+        self.window_notify.notify_waiters();
+    }
+
     fn insert_stream(&self, stream_id: u32, tx: mpsc::Sender<StreamEvent>) -> bool {
         let mut streams = self.streams.lock().expect("streams 锁");
         if streams.contains_key(&stream_id) {
             return false;
         }
         streams.insert(stream_id, tx);
+        drop(streams);
+        self.stats.active_streams.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     fn remove_stream(&self, stream_id: u32) {
-        self.streams.lock().expect("streams 锁").remove(&stream_id);
+        let removed = self.streams.lock().expect("streams 锁").remove(&stream_id);
+        if removed.is_some() {
+            self.stats.active_streams.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn close_streams(&self) {
         let mut streams = self.streams.lock().expect("streams 锁");
+        let count = streams.len() as u32;
         for (_, tx) in streams.drain() {
             let _ = tx.try_send(StreamEvent::Closed);
+        }
+        drop(streams);
+        if count > 0 {
+            self.stats
+                .active_streams
+                .fetch_sub(count, Ordering::Relaxed);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn data_loop(
     config: Arc<Config>,
     connection: Arc<Connection>,
     read: FramedRead,
     open: SessionOpen,
     shutdown: Arc<Notify>,
+    stream_window: u32,
+    connection_window: u32,
+    stats: Arc<PoolStats>,
 ) -> Result<()> {
     let data = Arc::new(DataConnection {
         connection: connection.clone(),
         streams: Mutex::new(HashMap::new()),
+        stream_window,
+        connection_send: Mutex::new(connection_window),
+        connection_max: MAX_CONNECTION_WINDOW,
+        window_notify: Notify::new(),
+        stats,
     });
     let result = data_loop_inner(
         config,
@@ -631,8 +858,15 @@ async fn data_loop_inner(
                     }
                     FrameType::WindowUpdate => {
                         let delta = decode_window_update(frame.payload())?;
-                        let tx = data.streams.lock().expect("streams 锁").get(&frame.stream_id()).cloned();
-                        if let Some(tx) = tx {
+                        if frame.stream_id() == 0 {
+                            data.grant_connection(delta);
+                        } else if let Some(tx) = data
+                            .streams
+                            .lock()
+                            .expect("streams 锁")
+                            .get(&frame.stream_id())
+                            .cloned()
+                        {
                             let _ = tx.try_send(StreamEvent::WindowUpdate(delta));
                         }
                     }
@@ -691,7 +925,30 @@ async fn handle_open(
         return Ok(());
     };
 
-    let target = match timeout(OPEN_TIMEOUT, TcpStream::connect(tunnel.target)).await {
+    let mut proxy_header = Vec::new();
+    if tunnel.proxy_protocol.is_enabled() {
+        let source = open.src_addr.to_socket_addr();
+        let Some(destination) = normalize_destination(source, open.dst_addr.to_socket_addr())
+        else {
+            send_open_error(&data, stream_id, Status::ProtocolError).await;
+            return Ok(());
+        };
+        if let Err(error) = srcp_proxy::encode(
+            tunnel.proxy_protocol,
+            ProxyKind::Stream,
+            source,
+            destination,
+            &mut proxy_header,
+        ) {
+            eprintln!(
+                "流 {stream_id} 构造 PROXY 头失败：{error}（src={source}, dst={destination}）"
+            );
+            send_open_error(&data, stream_id, Status::ProtocolError).await;
+            return Ok(());
+        }
+    }
+
+    let mut target = match timeout(OPEN_TIMEOUT, TcpStream::connect(tunnel.target)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             eprintln!("连接目标 {} 失败：{error}", tunnel.target);
@@ -703,6 +960,14 @@ async fn handle_open(
             return Ok(());
         }
     };
+
+    if !proxy_header.is_empty()
+        && let Err(error) = target.write_all(&proxy_header).await
+    {
+        eprintln!("流 {stream_id} 写 PROXY 头失败：{error}");
+        send_open_error(&data, stream_id, Status::TargetUnreachable).await;
+        return Ok(());
+    }
 
     let (tx, rx) = mpsc::channel(64);
     if !data.insert_stream(stream_id, tx) {
@@ -731,6 +996,32 @@ async fn handle_open(
     Ok(())
 }
 
+/// 归一化 IPv4-mapped 地址；目的 IP 未指定时按源地址族补全。
+fn normalize_destination(source: SocketAddr, destination: SocketAddr) -> Option<SocketAddr> {
+    let source_ip = normalize_ip(source.ip());
+    let destination_ip = normalize_ip(destination.ip());
+    let destination_ip = if destination_ip.is_unspecified() {
+        if source_ip.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        }
+    } else {
+        destination_ip
+    };
+    if source_ip.is_ipv4() != destination_ip.is_ipv4() {
+        return None;
+    }
+    Some(SocketAddr::new(destination_ip, destination.port()))
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(value) => value.to_ipv4_mapped().map_or(IpAddr::V6(value), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 async fn send_open_error(data: &DataConnection, stream_id: u32, status: Status) {
     let ack = OpenAck { status };
     let _ = data
@@ -754,7 +1045,7 @@ async fn stream_relay(
     mut rx: mpsc::Receiver<StreamEvent>,
 ) {
     let (mut target_read, mut target_write) = target.into_split();
-    let mut send_credits = STREAM_WINDOW;
+    let mut send_credits = data.stream_window;
     let mut local_done = false;
     let mut remote_done = false;
     let mut buf = vec![0u8; 16 * 1024];
@@ -768,14 +1059,19 @@ async fn stream_relay(
             reset = true;
             break;
         }
-        let limit = usize::try_from(send_credits.min(data.connection.max_frame))
-            .unwrap_or(0)
-            .min(buf.len());
+        let limit = usize::try_from(
+            send_credits
+                .min(data.connection_available())
+                .min(data.connection.max_frame),
+        )
+        .unwrap_or(0)
+        .min(buf.len());
         tokio::select! {
             _ = data.connection.notify.notified() => {
                 reset = true;
                 break;
             }
+            _ = data.window_notify.notified(), if data.connection_available() == 0 => {}
             event = rx.recv() => {
                 match event {
                     Some(StreamEvent::Data(bytes)) => {
@@ -784,12 +1080,21 @@ async fn stream_relay(
                             reset = true;
                             break;
                         }
+                        let delta = bytes.len() as u32;
                         let _ = data
                             .connection
                             .send(
                                 FrameType::WindowUpdate,
                                 stream_id,
-                                srcp_core::flow::encode_window_update(bytes.len() as u32).to_vec(),
+                                srcp_core::flow::encode_window_update(delta).to_vec(),
+                            )
+                            .await;
+                        let _ = data
+                            .connection
+                            .send(
+                                FrameType::WindowUpdate,
+                                0,
+                                srcp_core::flow::encode_window_update(delta).to_vec(),
                             )
                             .await;
                     }
@@ -822,6 +1127,10 @@ async fn stream_relay(
                         }
                     }
                     Ok(n) => {
+                        if !data.try_take_connection(n as u32) {
+                            reset = true;
+                            break;
+                        }
                         send_credits = send_credits.saturating_sub(n as u32);
                         if !data
                             .connection
@@ -853,4 +1162,37 @@ async fn stream_relay(
             .await;
     }
     data.remove_stream(stream_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_uses_source_family_when_unspecified() {
+        let source = "198.51.100.9:40000".parse().expect("源");
+        let destination = "0.0.0.0:5353".parse().expect("目的");
+        let normalized = normalize_destination(source, destination).expect("归一化");
+        assert_eq!(normalized, "0.0.0.0:5353".parse().expect("期望"));
+
+        let source = "[2001:db8::9]:40000".parse().expect("源");
+        let destination = "[::]:5353".parse().expect("目的");
+        let normalized = normalize_destination(source, destination).expect("归一化");
+        assert_eq!(normalized, "[::]:5353".parse().expect("期望"));
+    }
+
+    #[test]
+    fn destination_normalizes_ipv4_mapped() {
+        let source = "[::ffff:198.51.100.9]:40000".parse().expect("源");
+        let destination = "203.0.113.7:443".parse().expect("目的");
+        let normalized = normalize_destination(source, destination).expect("归一化");
+        assert_eq!(normalized, "203.0.113.7:443".parse().expect("期望"));
+    }
+
+    #[test]
+    fn destination_rejects_family_mismatch() {
+        let source = "198.51.100.9:40000".parse().expect("源");
+        let destination = "[2001:db8::7]:443".parse().expect("目的");
+        assert!(normalize_destination(source, destination).is_none());
+    }
 }
