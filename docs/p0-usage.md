@@ -2,8 +2,10 @@
 
 - 状态：P1 可用，2026-11-23
 - 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD、zstd、
-  控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol
-- 未包含：UDP 转发、入口 PROXY 解析、QUIC/KCP、Compio 运行时、控制面高可用
+  控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol、
+  接收窗口与本地准入执行、控制连接重连、握手/Attach 失败限速、流空闲超时
+- 未包含：UDP 转发、入口 PROXY 解析、QUIC/KCP、Compio 运行时、控制面高可用、
+  指标/管理面
 
 > 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P1 更新。
 
@@ -12,6 +14,7 @@
 ```bash
 cargo build -p srcp-server -p srcp-client
 cargo test --workspace
+bash tests/e2e.sh          # 需要 Python 3；覆盖 4 MiB 双向 echo、PROXY v2、控制重连
 ```
 
 默认启用 Tokio 后端。Compio 构建目前只保留骨架，P1 运行时会明确提示暂不支持。
@@ -137,18 +140,26 @@ curl -v http://203.0.113.10:2222/
 - `attach_token` 为控制连接生命周期内的并发配额，连接关闭释放槽；
 - 服务端按活跃流最少 + 轮询分配流；单连接故障只影响其上的流；
 - 流级与连接级 `WindowUpdate`，三层容量握手；
+- 接收侧执行流/连接窗口：`Data` 超出窗口即协议错误并断开；
+- `buffer_bytes` 本地准入：服务端统计访客侧待写字节，客户端统计目标侧待写字节；
+  跨连接共享配额，额度不足时暂停读取，额度随写出归还；
 - 缩容 `GoAway{scale_down}`：服务端停止分配新流，排空或 30 s 后关闭；
 - TCP 出口 PROXY protocol v1/v2（`proxy-header`，运行时无关）；
-- 服务端 `dst_addr` 默认取 accepted `local_addr()`，UDP 时代取 socket local。
+- 服务端 `dst_addr` 默认取 accepted `local_addr()`，UDP 时代取 socket local；
+- 控制连接断开后按 1 s → 60 s 指数退避（±20% 抖动）重连并重新 `Register`；
+- 握手/Attach 失败按 IP 限速：10 次失败后临时封禁 30 s；全局 1024、单 IP 16 个
+  并发半开握手槽；
+- TCP 流 300 s 无双向数据发送 `Close{RST, idle_timeout}`；
+- 数据连接与流日志带 `conn_id`/`stream_id`，便于池化后排障。
 
 ## 7. P1 明确限制
 
 - 只有 TCP；UDP/QUIC/KCP 未实现，UDP 的 v2 PP 代码已在 `srcp-proxy` 中准备好；
 - 入口 PROXY 解析（含 `trusted_proxies`）在 P2；
-- `buffer_bytes` 已参与握手协商并下发，当前主要执行流/连接窗口；
-  跨连接本地准入的精确记账在 P2 补齐；
-- 客户端断线重连是“池内单连接重连”，控制连接断开仍需重启客户端；
-- 没有指标/管理面；日志为 stderr 文本；
+- `buffer_bytes` 已按接收侧排队字节执行；它不替代流窗口/连接窗口，也不统计
+  发送方已入队但尚未被对端消费的在途字节；
+- 控制连接重连会重建数据连接池，但 **v1 不恢复已建流**，重连前访客连接会断开；
+- 没有指标/管理面；日志为 stderr 文本，已带 `conn_id`/`stream_id`；
 - Compio 构建可编译但不能运行 P1 服务端/客户端，运行时从 P5 开始。
 
 ## 8. 安全注意

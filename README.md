@@ -4,8 +4,9 @@
 
 > **状态：P1 可用（Tokio + TCP）。** 身份签名、token 认证、临时 X25519、
 > 应用层 AEAD、zstd、控制连接注册、`N/auto` 数据连接池、三层握手容量、
-> TCP 出口 PROXY protocol v1/v2 已打通。UDP/入口 PP/KCP/QUIC 仍按路线后置。
-> 使用说明见 [P1 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
+> TCP 出口 PROXY protocol v1/v2、接收窗口/本地准入、控制连接重连与失败限速
+> 已打通。UDP/入口 PP/KCP/QUIC 仍按路线后置。使用说明见
+> [P1 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
 
 ## 结构
 
@@ -89,6 +90,7 @@ TCP/KCP 的会话密钥来自每连接临时 X25519，token 与固定身份私�
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+bash tests/e2e.sh                # 4 MiB 双向 echo、PROXY v2、控制重连
 cargo check -p srcp-transport --no-default-features --features compio-backend,tcp
 cargo check -p srcp-server --no-default-features --features compio-backend
 cargo check -p srcp-client --no-default-features --features compio-backend

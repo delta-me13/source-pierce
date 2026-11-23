@@ -1,7 +1,7 @@
-//! P0 服务端运行时：控制连接、单数据连接、公网 TCP 入口与转发。
+//! P1 服务端运行时：控制连接、数据连接池、三层流控、入口转发与出口 PP。
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -9,7 +9,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use ring::rand::{SecureRandom, SystemRandom};
 use srcp_core::crypto::{AeadAlgorithm, constant_time_eq};
-use srcp_core::flow::{Close, MAX_CONNECTION_WINDOW, MAX_STREAM_WINDOW, decode_window_update};
+use srcp_core::flow::{
+    Admission, AdmissionLease, Close, MAX_CONNECTION_WINDOW, MAX_STREAM_WINDOW,
+    decode_window_update,
+};
 use srcp_core::frame::{Frame, FrameType, Transport};
 use srcp_core::handshake::{
     HandshakeError, MAX_HANDSHAKE_PAYLOAD, ServerConfig, ServerHandshake, decode_hello,
@@ -23,7 +26,7 @@ use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{FramedRead, FramedStream, FramedWrite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::{interval, timeout};
 
 use crate::config::{Config, Identity, Token, Tunnel};
@@ -32,9 +35,20 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_PING: Duration = Duration::from_secs(30);
 const CONTROL_IDLE: Duration = Duration::from_secs(90);
+const STREAM_IDLE: Duration = Duration::from_secs(300);
 const REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 const MAX_FRAME: u32 = 64 * 1024;
+/// 全局同时进行握手的连接上限，防止半开连接耗尽资源。
+const MAX_PENDING_HANDSHAKES: usize = 1024;
+/// 单个 IP 同时进行握手的连接上限。
+const MAX_PENDING_PER_IP: u32 = 16;
+/// 每个 IP 的失败令牌桶容量。
+const FAILURE_BURST: f64 = 10.0;
+/// 失败令牌恢复速率（每秒）。
+const FAILURE_REFILL_PER_SEC: f64 = 1.0 / 6.0;
+/// 失败耗尽后的临时封禁时长。
+const FAILURE_BLOCK: Duration = Duration::from_secs(30);
 
 /// 启动服务端运行时。
 pub fn run(config: Config) -> Result<()> {
@@ -119,6 +133,7 @@ struct App {
     config: Config,
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
     replay: Mutex<ReplayCache>,
+    limiter: Arc<Limiter>,
     next_session: AtomicU64,
     next_data_connection: AtomicU64,
     rng: SystemRandom,
@@ -131,6 +146,7 @@ impl App {
             config,
             sessions: Mutex::new(HashMap::new()),
             replay: Mutex::new(HashMap::new()),
+            limiter: Arc::new(Limiter::new()),
             next_session: AtomicU64::new(1),
             next_data_connection: AtomicU64::new(1),
             rng,
@@ -155,7 +171,7 @@ impl App {
         false
     }
 
-    fn create_session(&self, client_id: &str) -> Arc<Session> {
+    fn create_session(&self, client_id: &str, buffer_bytes: u32) -> Arc<Session> {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let mut attach_token = [0u8; 16];
         // SystemRandom 失败等同于致命错误；用 UUID 风格的回退避免静默零 token。
@@ -170,6 +186,8 @@ impl App {
             closed: AtomicBool::new(false),
             data: Mutex::new(DataPool::default()),
             max_data_connections: self.config.max_data_connections_per_client,
+            admission: Arc::new(Admission::new(buffer_bytes)),
+            admission_notify: Arc::new(Notify::new()),
         });
         self.sessions
             .lock()
@@ -218,6 +236,128 @@ enum AttachOutcome {
     Full,
 }
 
+/// 握手/Attach 失败限速与半开连接上限。
+struct Limiter {
+    pending_total: Arc<Semaphore>,
+    pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
+    failures: Mutex<HashMap<IpAddr, FailureState>>,
+}
+
+struct FailureState {
+    tokens: f64,
+    last: Instant,
+    blocked_until: Option<Instant>,
+}
+
+struct HandshakePermit {
+    limiter: Arc<Limiter>,
+    ip: IpAddr,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for HandshakePermit {
+    fn drop(&mut self) {
+        let mut pending = self.limiter.pending_by_ip.lock().expect("pending_by_ip 锁");
+        if let Some(count) = pending.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pending.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self {
+            pending_total: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            pending_by_ip: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 尝试占用一个握手槽；返回 `None` 表示限速或半开连接已满。
+    fn begin_handshake(self: &Arc<Self>, ip: IpAddr) -> Option<HandshakePermit> {
+        if self.is_blocked(ip) {
+            return None;
+        }
+        {
+            let mut pending = self.pending_by_ip.lock().expect("pending_by_ip 锁");
+            let count = pending.entry(ip).or_insert(0);
+            if *count >= MAX_PENDING_PER_IP {
+                return None;
+            }
+            *count += 1;
+        }
+        match self.pending_total.clone().try_acquire_owned() {
+            Ok(permit) => Some(HandshakePermit {
+                limiter: self.clone(),
+                ip,
+                _permit: permit,
+            }),
+            Err(_) => {
+                let mut pending = self.pending_by_ip.lock().expect("pending_by_ip 锁");
+                if let Some(count) = pending.get_mut(&ip) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        pending.remove(&ip);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn is_blocked(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut failures = self.failures.lock().expect("failures 锁");
+        let Some(state) = failures.get_mut(&ip) else {
+            return false;
+        };
+        if let Some(until) = state.blocked_until {
+            if until > now {
+                return true;
+            }
+            state.blocked_until = None;
+            state.tokens = FAILURE_BURST;
+            state.last = now;
+        }
+        false
+    }
+
+    /// 记录一次失败；连续失败耗尽令牌后临时封禁该 IP。
+    fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let mut failures = self.failures.lock().expect("failures 锁");
+        if failures.len() > 4096 {
+            failures.retain(|_, state| {
+                state.blocked_until.is_some_and(|until| until > now)
+                    || now.saturating_duration_since(state.last) < Duration::from_secs(600)
+            });
+        }
+        let state = failures.entry(ip).or_insert_with(|| FailureState {
+            tokens: FAILURE_BURST,
+            last: now,
+            blocked_until: None,
+        });
+        let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
+        state.last = now;
+        state.tokens = (state.tokens + elapsed * FAILURE_REFILL_PER_SEC).min(FAILURE_BURST);
+        if state.blocked_until.is_some_and(|until| until > now) {
+            return;
+        }
+        state.tokens -= 1.0;
+        if state.tokens <= 0.0 {
+            state.tokens = 0.0;
+            state.blocked_until = Some(now + FAILURE_BLOCK);
+            eprintln!(
+                "IP {ip} 握手/Attach 失败次数过多，封禁 {} s",
+                FAILURE_BLOCK.as_secs()
+            );
+        }
+    }
+}
+
 struct Session {
     id: u64,
     client_id: String,
@@ -225,6 +365,9 @@ struct Session {
     closed: AtomicBool,
     data: Mutex<DataPool>,
     max_data_connections: u16,
+    /// 跨该客户端所有数据连接的本地准入配额（`buffer_bytes`）。
+    admission: Arc<Admission>,
+    admission_notify: Arc<Notify>,
 }
 
 impl Session {
@@ -306,7 +449,7 @@ struct DataConnection {
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
     next_stream: AtomicU32,
-    streams: Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>,
+    streams: Mutex<HashMap<u32, StreamSlot>>,
     max_frame: u32,
     stream_window: u32,
     connection_send: Mutex<u32>,
@@ -314,6 +457,18 @@ struct DataConnection {
     window_notify: Notify,
     stream_notify: Notify,
     draining: AtomicBool,
+    /// 本端接收窗口：对端已发送但尚未由本地写出的字节。
+    recv_connection: Mutex<u32>,
+    connection_recv_initial: u32,
+    stream_recv_initial: u32,
+    /// 该客户端所有数据连接共享的本地准入配额。
+    admission: Arc<Admission>,
+    admission_notify: Arc<Notify>,
+}
+
+struct StreamSlot {
+    tx: mpsc::Sender<StreamEvent>,
+    recv_window: u32,
 }
 
 impl DataConnection {
@@ -334,11 +489,58 @@ impl DataConnection {
         true
     }
 
-    fn grant_connection(&self, delta: u32) {
+    fn grant_connection(&self, delta: u32) -> CoreResult<()> {
         let mut window = self.connection_send.lock().expect("connection_send 锁");
-        *window = window.saturating_add(delta).min(self.connection_max);
+        let next = window.checked_add(delta).ok_or(Error::FlowControl)?;
+        if next > self.connection_max {
+            return Err(Error::FlowControl);
+        }
+        *window = next;
         drop(window);
         self.window_notify.notify_waiters();
+        Ok(())
+    }
+
+    fn stream_tx(&self, stream_id: u32) -> Option<mpsc::Sender<StreamEvent>> {
+        self.streams
+            .lock()
+            .expect("streams 锁")
+            .get(&stream_id)
+            .map(|slot| slot.tx.clone())
+    }
+
+    /// 校验并消耗接收窗口；流不存在、窗口不足都返回协议错误。
+    fn consume_receive(&self, stream_id: u32, amount: u32) -> CoreResult<()> {
+        let mut connection = self.recv_connection.lock().expect("recv_connection 锁");
+        let mut streams = self.streams.lock().expect("streams 锁");
+        let Some(slot) = streams.get_mut(&stream_id) else {
+            return Err(Error::InvalidStreamState("Data 指向不存在的流"));
+        };
+        if *connection < amount || slot.recv_window < amount {
+            return Err(Error::FlowControl);
+        }
+        *connection -= amount;
+        slot.recv_window -= amount;
+        Ok(())
+    }
+
+    /// 本地写出后归还接收窗口，返回实际可以回填的 (流, 连接) 增量。
+    fn restore_receive(&self, stream_id: u32, amount: u32) -> (u32, u32) {
+        let mut connection = self.recv_connection.lock().expect("recv_connection 锁");
+        let connection_grant = amount.min(self.connection_recv_initial.saturating_sub(*connection));
+        *connection += connection_grant;
+        drop(connection);
+
+        let mut streams = self.streams.lock().expect("streams 锁");
+        let stream_grant = match streams.get_mut(&stream_id) {
+            Some(slot) => {
+                let grant = amount.min(self.stream_recv_initial.saturating_sub(slot.recv_window));
+                slot.recv_window += grant;
+                grant
+            }
+            None => 0,
+        };
+        (stream_grant, connection_grant)
     }
 
     fn allocate(&self, tx: mpsc::Sender<StreamEvent>) -> Option<u32> {
@@ -355,7 +557,13 @@ impl DataConnection {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    self.streams.lock().expect("streams 锁").insert(next, tx);
+                    self.streams.lock().expect("streams 锁").insert(
+                        next,
+                        StreamSlot {
+                            tx,
+                            recv_window: self.stream_recv_initial,
+                        },
+                    );
                     return Some(next);
                 }
                 Err(actual) => current = actual,
@@ -366,6 +574,20 @@ impl DataConnection {
     fn remove_stream(&self, stream_id: u32) {
         self.streams.lock().expect("streams 锁").remove(&stream_id);
         self.stream_notify.notify_waiters();
+    }
+
+    /// 等待并占用本地准入额度；额度释放时由 `admission_notify` 唤醒。
+    async fn acquire_admission(&self, amount: u32) -> BudgetLease {
+        loop {
+            let notified = self.admission_notify.notified();
+            if let Some(lease) = self.admission.try_lease(amount) {
+                return BudgetLease {
+                    lease: Some(lease),
+                    notify: self.admission_notify.clone(),
+                };
+            }
+            notified.await;
+        }
     }
 
     async fn send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) -> bool {
@@ -403,16 +625,29 @@ impl DataConnection {
 
     fn close_streams(&self) {
         let mut streams = self.streams.lock().expect("streams 锁");
-        for (_, tx) in streams.drain() {
-            let _ = tx.try_send(StreamEvent::Closed);
+        for (_, slot) in streams.drain() {
+            let _ = slot.tx.try_send(StreamEvent::Closed);
         }
+    }
+}
+
+#[derive(Debug)]
+struct BudgetLease {
+    lease: Option<AdmissionLease>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        drop(self.lease.take());
+        self.notify.notify_waiters();
     }
 }
 
 #[derive(Debug)]
 enum StreamEvent {
     OpenAck(Status),
-    Data(Vec<u8>),
+    Data { bytes: Vec<u8>, lease: BudgetLease },
     WindowUpdate(u32),
     Close(Close),
     Closed,
@@ -450,6 +685,7 @@ struct ServerLink {
     cipher: SessionCipher,
     stream_window: u32,
     connection_window: u32,
+    buffer_bytes: u32,
 }
 
 async fn handle_connection(
@@ -460,9 +696,14 @@ async fn handle_connection(
     allowed: Arc<HashSet<[u8; 16]>>,
 ) -> Result<()> {
     let mut framed = FramedStream::new(stream);
+    let Some(permit) = app.limiter.begin_handshake(peer.ip()) else {
+        eprintln!("连接 {peer} 被握手限速拒绝");
+        return Ok(());
+    };
     let link = match server_handshake(&app, &mut framed, &allowed).await {
         Ok(value) => value,
         Err(error) => {
+            app.limiter.record_failure(peer.ip());
             send_handshake_error(&mut framed, &error).await;
             return Err(anyhow::anyhow!("握手失败：{error}"));
         }
@@ -495,6 +736,7 @@ async fn handle_connection(
             return Err(anyhow::anyhow!("等待首帧超时"));
         }
     };
+    drop(permit);
 
     match first.frame_type() {
         FrameType::Register => {
@@ -511,6 +753,7 @@ async fn handle_connection(
                 peer,
                 local,
                 max_frame,
+                link.buffer_bytes,
             )
             .await
         }
@@ -622,6 +865,7 @@ async fn server_handshake(
         cipher,
         stream_window: established.stream_window,
         connection_window: established.connection_window,
+        buffer_bytes: established.buffer_bytes,
     })
 }
 
@@ -738,6 +982,7 @@ async fn handle_control(
     peer: SocketAddr,
     local: SocketAddr,
     _max_frame: u32,
+    buffer_bytes: u32,
 ) -> Result<()> {
     let mut session: Option<Arc<Session>> = None;
     let mut registered: HashSet<(String, String)> = HashSet::new();
@@ -781,6 +1026,7 @@ async fn handle_control(
                             &mut session,
                             &mut registered,
                             &register,
+                            buffer_bytes,
                         );
                         if let Ok(frame) = ack.to_frame()
                             && tx.send(Outbound::Frame {
@@ -860,6 +1106,7 @@ fn register_batch(
     session: &mut Option<Arc<Session>>,
     registered: &mut HashSet<(String, String)>,
     register: &Register,
+    buffer_bytes: u32,
 ) -> RegisterAck {
     if let Some(existing) = session.as_ref()
         && existing.closed.load(Ordering::Relaxed)
@@ -923,7 +1170,7 @@ fn register_batch(
     }
 
     if session.is_none() && entries.iter().any(|entry| entry.status.is_ok()) {
-        *session = Some(app.create_session(&token.client_id));
+        *session = Some(app.create_session(&token.client_id, buffer_bytes));
     }
 
     let (session_id, attach_token, max_data_connections) = match session {
@@ -960,6 +1207,16 @@ async fn send_goaway(tx: &mpsc::Sender<Outbound>, code: GoAwayCode, reason: &str
     }
 }
 
+fn send_connection_goaway(connection: &DataConnection, code: GoAwayCode, reason: &str) {
+    let goaway = srcp_core::session::GoAway {
+        code,
+        reason: reason.to_owned(),
+    };
+    if let Ok(frame) = goaway.to_frame() {
+        connection.try_send(FrameType::GoAway, 0, frame.payload().to_vec());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_data(
     app: Arc<App>,
@@ -978,6 +1235,7 @@ async fn handle_data(
     let attach = match Attach::decode(first.payload()) {
         Ok(attach) => attach,
         Err(error) => {
+            app.limiter.record_failure(peer.ip());
             send_goaway(&tx, GoAwayCode::AuthFailed, &error.to_string()).await;
             closed.store(true, Ordering::Relaxed);
             notify.notify_waiters();
@@ -986,6 +1244,7 @@ async fn handle_data(
     };
 
     let Some(session) = app.session(attach.session_id) else {
+        app.limiter.record_failure(peer.ip());
         send_goaway(&tx, GoAwayCode::AuthFailed, "session 不存在").await;
         closed.store(true, Ordering::Relaxed);
         notify.notify_waiters();
@@ -995,6 +1254,7 @@ async fn handle_data(
         || session.client_id != token.client_id
         || !constant_time_eq(&session.attach_token, &attach.attach_token)
     {
+        app.limiter.record_failure(peer.ip());
         send_goaway(&tx, GoAwayCode::AuthFailed, "Attach 凭证无效").await;
         closed.store(true, Ordering::Relaxed);
         notify.notify_waiters();
@@ -1015,10 +1275,16 @@ async fn handle_data(
         window_notify: Notify::new(),
         stream_notify: Notify::new(),
         draining: AtomicBool::new(false),
+        recv_connection: Mutex::new(connection_window),
+        connection_recv_initial: connection_window,
+        stream_recv_initial: stream_window,
+        admission: session.admission.clone(),
+        admission_notify: session.admission_notify.clone(),
     });
     match session.add_data(connection.clone()) {
         AttachOutcome::Ok => {}
         AttachOutcome::Closed => {
+            app.limiter.record_failure(peer.ip());
             send_goaway(&tx, GoAwayCode::AuthFailed, "session 已关闭").await;
             closed.store(true, Ordering::Relaxed);
             notify.notify_waiters();
@@ -1032,15 +1298,21 @@ async fn handle_data(
         }
     }
     println!(
-        "客户端 {} session={} 数据连接已绑定，来自 {peer}",
-        token.client_id, session.id
+        "客户端 {} session={} conn={} 数据连接已绑定，来自 {peer}",
+        token.client_id, session.id, connection.id
     );
 
-    let result = data_loop(&connection, &mut read, &mut open).await;
+    let result = data_loop(&connection, &mut read, &mut open)
+        .await
+        .with_context(|| format!("conn={} 数据连接结束", connection.id));
 
     connection.mark_closed();
     connection.close_streams();
     session.remove_data(connection.id);
+    println!(
+        "客户端 {} session={} conn={} 数据连接已释放",
+        token.client_id, session.id, connection.id
+    );
     closed.store(true, Ordering::Relaxed);
     notify.notify_waiters();
     result?;
@@ -1079,32 +1351,45 @@ async fn data_loop(
                 match frame.frame_type() {
                     FrameType::OpenAck => {
                         let ack = srcp_core::session::OpenAck::decode(frame.payload())?;
-                        if let Some(tx) = connection.streams.lock().expect("streams 锁").get(&frame.stream_id()).cloned() {
+                        if let Some(tx) = connection.stream_tx(frame.stream_id()) {
                             let _ = tx.try_send(StreamEvent::OpenAck(ack.status));
                         }
                     }
                     FrameType::Data => {
-                        let tx = connection.streams.lock().expect("streams 锁").get(&frame.stream_id()).cloned();
-                        if let Some(tx) = tx
+                        let stream_id = frame.stream_id();
+                        if let Err(error) = connection.consume_receive(
+                            stream_id,
+                            frame.payload().len() as u32,
+                        ) {
+                            send_connection_goaway(connection, GoAwayCode::ProtocolError, &error.to_string());
+                            return Err(error);
+                        }
+                        let lease =
+                            connection.acquire_admission(frame.payload().len() as u32).await;
+                        if let Some(tx) = connection.stream_tx(stream_id)
                             && tx
-                                .send(StreamEvent::Data(frame.payload().to_vec()))
+                                .send(StreamEvent::Data {
+                                    bytes: frame.payload().to_vec(),
+                                    lease,
+                                })
                                 .await
                                 .is_err()
                         {
-                            connection.remove_stream(frame.stream_id());
+                            connection.remove_stream(stream_id);
                         }
                     }
                     FrameType::WindowUpdate => {
                         let delta = decode_window_update(frame.payload())?;
                         if frame.stream_id() == 0 {
-                            connection.grant_connection(delta);
-                        } else if let Some(tx) = connection
-                            .streams
-                            .lock()
-                            .expect("streams 锁")
-                            .get(&frame.stream_id())
-                            .cloned()
-                        {
+                            if let Err(error) = connection.grant_connection(delta) {
+                                send_connection_goaway(
+                                    connection,
+                                    GoAwayCode::ProtocolError,
+                                    "连接窗口超过上限",
+                                );
+                                return Err(error);
+                            }
+                        } else if let Some(tx) = connection.stream_tx(frame.stream_id()) {
                             let _ = tx.try_send(StreamEvent::WindowUpdate(delta));
                         }
                     }
@@ -1113,9 +1398,9 @@ async fn data_loop(
                         let tx = {
                             let mut streams = connection.streams.lock().expect("streams 锁");
                             if close.is_rst() {
-                                streams.remove(&frame.stream_id())
+                                streams.remove(&frame.stream_id()).map(|slot| slot.tx)
                             } else {
-                                streams.get(&frame.stream_id()).cloned()
+                                streams.get(&frame.stream_id()).map(|slot| slot.tx.clone())
                             }
                         };
                         if let Some(tx) = tx {
@@ -1284,6 +1569,8 @@ async fn handle_visitor(
     let mut remote_done = false;
     let mut buf = vec![0u8; 16 * 1024];
     let mut reset = false;
+    let mut close_status = Status::Canceled;
+    let mut last_activity = Instant::now();
 
     loop {
         if local_done && remote_done {
@@ -1303,32 +1590,67 @@ async fn handle_visitor(
                 break;
             }
             _ = connection.window_notify.notified(), if connection.connection_available() == 0 => {}
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                last_activity + STREAM_IDLE,
+            )) => {
+                close_status = Status::IdleTimeout;
+                reset = true;
+                break;
+            }
             event = rx.recv() => {
                 match event {
-                    Some(StreamEvent::Data(data)) => {
-                        if let Err(error) = visitor_write.write_all(&data).await {
-                            eprintln!("写访客失败：{error}");
+                    Some(StreamEvent::Data { bytes, lease }) => {
+                        last_activity = Instant::now();
+                        if let Err(error) = visitor_write.write_all(&bytes).await {
+                            eprintln!(
+                                "conn={} stream={stream_id} 写访客失败：{error}",
+                                connection.id
+                            );
                             reset = true;
                             break;
                         }
-                        let delta = data.len() as u32;
-                        let _ = connection
-                            .send(
-                                FrameType::WindowUpdate,
-                                stream_id,
-                                srcp_core::flow::encode_window_update(delta).to_vec(),
-                            )
-                            .await;
-                        let _ = connection
-                            .send(
-                                FrameType::WindowUpdate,
-                                0,
-                                srcp_core::flow::encode_window_update(delta).to_vec(),
-                            )
-                            .await;
+                        let amount = bytes.len() as u32;
+                        drop(lease);
+                        let (stream_grant, connection_grant) =
+                            connection.restore_receive(stream_id, amount);
+                        if stream_grant > 0 {
+                            let _ = connection
+                                .send(
+                                    FrameType::WindowUpdate,
+                                    stream_id,
+                                    srcp_core::flow::encode_window_update(stream_grant).to_vec(),
+                                )
+                                .await;
+                        }
+                        if connection_grant > 0 {
+                            let _ = connection
+                                .send(
+                                    FrameType::WindowUpdate,
+                                    0,
+                                    srcp_core::flow::encode_window_update(connection_grant)
+                                        .to_vec(),
+                                )
+                                .await;
+                        }
                     }
                     Some(StreamEvent::WindowUpdate(delta)) => {
-                        send_credits = send_credits.saturating_add(delta).min(MAX_STREAM_WINDOW);
+                        match send_credits.checked_add(delta) {
+                            Some(next) if next <= MAX_STREAM_WINDOW => send_credits = next,
+                            _ => {
+                                eprintln!(
+                                    "conn={} stream={stream_id} 流窗口超过上限",
+                                    connection.id
+                                );
+                                send_connection_goaway(
+                                    &connection,
+                                    GoAwayCode::ProtocolError,
+                                    "流窗口超过上限",
+                                );
+                                close_status = Status::ProtocolError;
+                                reset = true;
+                                break;
+                            }
+                        }
                     }
                     Some(StreamEvent::Close(close)) => {
                         if close.is_rst() {
@@ -1347,6 +1669,7 @@ async fn handle_visitor(
             result = visitor_read.read(&mut buf[..limit]), if !local_done && limit > 0 => {
                 match result {
                     Ok(0) => {
+                        last_activity = Instant::now();
                         local_done = true;
                         let _ = connection
                             .send(
@@ -1357,6 +1680,7 @@ async fn handle_visitor(
                             .await;
                     }
                     Ok(n) => {
+                        last_activity = Instant::now();
                         if !connection.try_take_connection(n as u32) {
                             reset = true;
                             break;
@@ -1368,7 +1692,10 @@ async fn handle_visitor(
                         }
                     }
                     Err(error) => {
-                        eprintln!("读访客失败：{error}");
+                        eprintln!(
+                            "conn={} stream={stream_id} 读访客失败：{error}",
+                            connection.id
+                        );
                         reset = true;
                         break;
                     }
@@ -1382,7 +1709,7 @@ async fn handle_visitor(
             .send(
                 FrameType::Close,
                 stream_id,
-                Close::rst(Status::Canceled).encode().to_vec(),
+                Close::rst(close_status).encode().to_vec(),
             )
             .await;
     }
@@ -1416,6 +1743,11 @@ mod tests {
             window_notify: Notify::new(),
             stream_notify: Notify::new(),
             draining: AtomicBool::new(false),
+            recv_connection: Mutex::new(8 * 1024 * 1024),
+            connection_recv_initial: 8 * 1024 * 1024,
+            stream_recv_initial: 256 * 1024,
+            admission: Arc::new(Admission::new(32 * 1024 * 1024)),
+            admission_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -1427,7 +1759,50 @@ mod tests {
             closed: AtomicBool::new(false),
             data: Mutex::new(DataPool::default()),
             max_data_connections: max,
+            admission: Arc::new(Admission::new(32 * 1024 * 1024)),
+            admission_notify: Arc::new(Notify::new()),
         }
+    }
+
+    #[test]
+    fn repeated_failures_block_and_expire() {
+        let limiter = Arc::new(Limiter::new());
+        let ip: IpAddr = "198.51.100.7".parse().expect("IP");
+        for _ in 0..=(FAILURE_BURST as usize) {
+            limiter.record_failure(ip);
+        }
+        assert!(limiter.is_blocked(ip));
+        assert!(limiter.begin_handshake(ip).is_none());
+
+        let other: IpAddr = "198.51.100.8".parse().expect("IP");
+        assert!(limiter.begin_handshake(other).is_some());
+    }
+
+    #[test]
+    fn pending_handshakes_are_capped_per_ip() {
+        let limiter = Arc::new(Limiter::new());
+        let ip: IpAddr = "198.51.100.9".parse().expect("IP");
+        let mut permits = Vec::new();
+        for _ in 0..MAX_PENDING_PER_IP {
+            permits.push(limiter.begin_handshake(ip).expect("槽位"));
+        }
+        assert!(limiter.begin_handshake(ip).is_none());
+        drop(permits);
+        assert!(limiter.begin_handshake(ip).is_some());
+    }
+
+    #[test]
+    fn receive_window_rejects_overrun_and_restores() {
+        let connection = connection(1);
+        let (tx, _rx) = mpsc::channel(1);
+        let stream_id = connection.allocate(tx).expect("流");
+        assert!(connection.consume_receive(stream_id, 256 * 1024).is_ok());
+        assert!(connection.consume_receive(stream_id, 1).is_err());
+        let (stream_grant, connection_grant) = connection.restore_receive(stream_id, 256 * 1024);
+        assert_eq!(stream_grant, 256 * 1024);
+        assert_eq!(connection_grant, 256 * 1024);
+        assert_eq!(connection.restore_receive(stream_id, 1), (0, 0));
+        assert!(connection.consume_receive(stream_id + 1, 1).is_err());
     }
 
     #[test]

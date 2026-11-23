@@ -35,3 +35,11 @@ jobs:
       - run: cargo clippy -p srcp-transport --no-default-features --features compio-backend,tcp --all-targets -- -D warnings
       - run: cargo check -p srcp-server --no-default-features --features compio-backend
       - run: cargo check -p srcp-client --no-default-features --features compio-backend
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --workspace
+      - run: bash tests/e2e.sh

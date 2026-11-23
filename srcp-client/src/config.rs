@@ -1,6 +1,6 @@
 //! 客户端 TOML 配置加载与校验。
 //!
-//! P0 只支持 `data_connections = 1` 与 TCP 目标；池化在 P1 接入。
+//! P1 支持固定 `N` / `auto` 数据连接池与 TCP 目标。
 
 use std::collections::HashSet;
 use std::net::SocketAddr;

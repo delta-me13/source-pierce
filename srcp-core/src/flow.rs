@@ -3,6 +3,9 @@
 //! 默认值来自 ADR-0013：流初始窗口 256 KiB、连接窗口 8 MiB、每客户端本地准入
 //! 32 MiB；流窗口上限 4 MiB、连接上限 64 MiB。UDP 不消耗连接窗口信用。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::crypto::{MAX_MAX_FRAME, MIN_MAX_FRAME};
 use crate::wire::Status;
 use crate::{Error, Result};
@@ -112,6 +115,111 @@ impl FlowLimits {
             .validate()
             .map_err(|_| Error::UnsupportedLimits("双方容量下限无法同时满足"))?;
         Ok(effective)
+    }
+}
+
+/// 每客户端本地准入配额。
+///
+/// `buffer_bytes` 不是线上窗口：它只限制本端为某个客户端排队的字节数。
+/// 该类型只做原子记账，不负责等待；运行时在额度不足时用 `Notify` 之类
+/// 的机制暂停读取源，额度释放后再继续。
+#[derive(Debug)]
+pub struct Admission {
+    limit: u32,
+    used: AtomicU32,
+}
+
+impl Admission {
+    /// 新建配额，`limit` 必须非零且已被 [`FlowLimits`] 校验。
+    pub const fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            used: AtomicU32::new(0),
+        }
+    }
+
+    /// 配额上限。
+    pub const fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// 当前已占用字节。
+    pub fn used(&self) -> u32 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// 当前可用字节。
+    pub fn available(&self) -> u32 {
+        self.limit.saturating_sub(self.used())
+    }
+
+    /// 尝试占用 `amount` 字节；额度不足时不做任何修改。
+    pub fn try_acquire(&self, amount: u32) -> bool {
+        if amount > self.limit {
+            return false;
+        }
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(amount) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 释放 `amount` 字节；释放超过已占用部分时按 0 处理。
+    pub fn release(&self, amount: u32) {
+        self.used
+            .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(amount))
+            })
+            .ok();
+    }
+
+    /// 尝试占用并返回 RAII 租约；租约析构时自动释放。
+    pub fn try_lease(self: &Arc<Self>, amount: u32) -> Option<AdmissionLease> {
+        if self.try_acquire(amount) {
+            Some(AdmissionLease {
+                admission: self.clone(),
+                amount,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// [`Admission`] 的 RAII 租约。
+///
+/// 数据帧在入队时占用额度，写入本地目标后租约析构即可释放；即使流被重置、
+/// 队列被丢弃，额度也不会泄漏。
+#[derive(Debug)]
+pub struct AdmissionLease {
+    admission: Arc<Admission>,
+    amount: u32,
+}
+
+impl AdmissionLease {
+    /// 租约字节数。
+    pub const fn amount(&self) -> u32 {
+        self.amount
+    }
+}
+
+impl Drop for AdmissionLease {
+    fn drop(&mut self) {
+        self.admission.release(self.amount);
     }
 }
 
@@ -325,6 +433,38 @@ pub fn decode_window_update(payload: &[u8]) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_is_bounded_and_reusable() {
+        let admission = Admission::new(1024);
+        assert_eq!(admission.available(), 1024);
+        assert!(admission.try_acquire(768));
+        assert_eq!(admission.used(), 768);
+        assert!(!admission.try_acquire(512));
+        assert!(admission.try_acquire(256));
+        assert_eq!(admission.available(), 0);
+        admission.release(1024);
+        assert_eq!(admission.used(), 0);
+        assert!(admission.try_acquire(1024));
+        assert!(!admission.try_acquire(1));
+    }
+
+    #[test]
+    fn admission_rejects_single_allocation_over_limit() {
+        let admission = Admission::new(1024);
+        assert!(!admission.try_acquire(1025));
+        assert_eq!(admission.used(), 0);
+    }
+
+    #[test]
+    fn admission_lease_releases_on_drop() {
+        let admission = Arc::new(Admission::new(1024));
+        {
+            let _lease = admission.try_lease(512).expect("租约");
+            assert_eq!(admission.available(), 512);
+        }
+        assert_eq!(admission.available(), 1024);
+    }
 
     #[test]
     fn flow_limits_validate_and_negotiate() {
