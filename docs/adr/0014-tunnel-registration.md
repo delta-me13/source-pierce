@@ -35,7 +35,7 @@ ADR-007 的链路从 `Open` 帧开始，但前半段缺失：服务端怎么知�
    - 缩容由客户端在该数据连接上发 `GoAway{scale_down}`；服务端收到后**立即停止在该连接分配新流**，已有流继续，等在途流结束或 30 s 后由服务端关闭连接；客户端把该连接标记为 draining，继续服务已分配流并等待对端关闭，35 s 仍未关闭则强制关闭；
    - 服务端用 `max_data_connections_per_client`（默认 16）兜底，超出的 `Attach` 回 `GoAway{overload}` 并关闭。
 8. **流分配**：服务端在新建访客流（TCP 连接或 UDP 映射）时，选择“活跃流最少”的数据连接，并列时轮询；`stream_id` 在**每条数据连接内独立分配**，`(conn_id, stream_id)` 唯一标识一条流。路由键为 `(client_id, user, name)`；`client_id` 来自 token，`key_id/identity` 不进入路由键。
-9. **故障域**：单条数据连接断开只 RST 其上的流，其他连接不受影响，客户端按目标数量补建；控制连接断开则关闭全部数据连接并重新注册（v1 不做跨连接会话恢复）。
+9. **故障域**：单条数据连接断开只 RST 其上的流，其他连接不受影响；每个池槽独立按 1 s → 60 s（±20% 抖动）指数退避补建，稳定运行后重置，缩容/主动关闭不重试。控制连接断开则关闭全部数据连接并重新注册（v1 不做跨连接会话恢复）。
 10. **三层容量上限**：流窗口、连接窗口、每客户端本地准入上限（默认 256 KiB / 8 MiB / 32 MiB）均在 `Hello/HelloAck` 中协商，生效值逐项取 `min`，并要求 `max_frame ≤ stream_window ≤ connection_window ≤ buffer_bytes`（ADR-0011、ADR-0013）。`buffer_bytes` 是**两端各自的本地准入上限，不是线上窗口**：服务端限制访客侧排队，客户端限制本地目标侧排队；`N` 条连接共享同一客户端配额，防止内存随 `N` 线性放大。超限时 TCP 暂停读取对应源、UDP 丢弃，不新增帧。服务端配置项为 `stream_window_bytes`/`connection_window_bytes`/`max_client_buffer_bytes`，客户端为 `stream_window_bytes`/`connection_window_bytes`/`max_buffer_bytes`。
 
 > 2026-11-20 补充（QUIC，ADR-0016）：QUIC 上每条数据连接 = 一条独立 QUIC 连接 + 一条双向流；控制连接独立。`N` 条数据连接 = `N` 条 QUIC 连接 + 1 条控制连接。B 方案（一条 QUIC 连接承载 N 条流）记录为 v2 候选，仅面向大量连接、频繁扩缩场景。

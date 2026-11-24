@@ -24,7 +24,7 @@
 - **2026-11-21：P0 全链路可用（Tokio + TCP）。** `srcp-core` 补齐握手、HandshakeError、身份签名、token HMAC、临时 X25519、AEAD/重密钥、zstd、流级窗口与帧 payload 编解码；`srcp-transport` 增加 Tokio 帧驱动；`srcp-server` / `srcp-client` 实现配置、密钥/token 工具、控制连接注册、单数据连接 `Attach` 与 TCP 转发。使用说明见 `docs/p0-usage.md`。
 - **2026-11-21：P1 设计冻结，待实现。** 连接池 `N/auto`、`attach_token` 并发配额、`GoAway{scale_down}` 排空、三层容量握手字段（`stream_window`/`connection_window`/`buffer_bytes`）、出口 PP（TCP v1/v2、UDP v2）与 `dst_addr` 默认语义已写入 ADR-0011/0012/0013/0014/0015/0018 及 `wire-v1`。
 - **2026-11-23：P1 TCP 链路可用。** 固定 `N`/`auto` 池、并发 `Attach` 槽、按活跃流最少 + 轮询分配、连接级 `WindowUpdate`、`GoAway{scale_down}` 排空、每隧道 TCP PP v1/v2 已接入；`srcp-proxy` 同时具备 v1/v2 解析与 UDP v2 构造/解析，UDP 转发与入口 PP 仍按 P2。
-- **2026-11-23：P1 收口。** 接收侧流/连接窗口校验、`buffer_bytes` 跨连接本地准入、`auto` 的 `scale_up_queue_bytes` 触发、控制连接指数退避重连与重新注册、握手/`Attach` 失败限速、TCP 流 300 s 空闲超时、`conn_id` 日志均已补齐；新增 `tests/e2e.sh` 覆盖 4 MiB 双向 echo、PROXY v2 与控制重连，并纳入 CI。仍缺指标/管理面，留待后续。
+- **2026-11-23：P1 收口。** 接收侧流/连接窗口校验、`buffer_bytes` 跨连接本地准入、`auto` 的 `scale_up_queue_bytes` 触发、控制连接指数退避重连与重新注册、数据连接按槽指数退避、握手/`Attach` 失败限速、TCP 流 300 s 空闲超时、`conn_id` 日志均已补齐；新增 `tests/e2e.sh` 覆盖 4 MiB 双向 echo、PROXY v2 与控制重连，并纳入 CI。仍缺指标/管理面，留待后续。
 
 ## 理由
 

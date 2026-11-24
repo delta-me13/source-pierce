@@ -40,6 +40,8 @@ const CONTROL_IDLE: Duration = Duration::from_secs(90);
 const STREAM_IDLE: Duration = Duration::from_secs(300);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// 数据连接存活超过该时长后，下一次失败重新从 1 s 开始退避。
+const DATA_CONNECTION_STABLE: Duration = Duration::from_secs(10);
 
 /// 启动客户端运行时。
 pub fn run(config: Config) -> Result<()> {
@@ -445,7 +447,6 @@ async fn serve_inner(
             shutdown.clone(),
             stats.clone(),
             pool_state.clone(),
-            false,
         );
     }
 
@@ -477,7 +478,6 @@ async fn serve_inner(
                         shutdown.clone(),
                         stats.clone(),
                         pool_state.clone(),
-                        false,
                     );
                     println!(
                         "连接池扩容到 {desired} 条（活跃流 {active}，待发送 {queued} 字节）"
@@ -518,12 +518,12 @@ async fn serve_inner(
                 }
             }
             joined = pool.join_next() => {
-                if joined.is_none() {
-                    break Err(anyhow::anyhow!("数据连接池已空"));
+                match joined {
+                    None => break Err(anyhow::anyhow!("数据连接池已空")),
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => eprintln!("数据连接任务异常：{error}"),
                 }
-                if let Some(Err(error)) = joined {
-                    eprintln!("数据连接任务异常：{error}");
-                }
+                // 任务自身负责失败退避与重连；这里只补建正常退出（如缩容）的槽位。
                 while pool.len() < usize::from(desired) {
                     spawn_data_task(
                         &mut pool,
@@ -533,7 +533,6 @@ async fn serve_inner(
                         shutdown.clone(),
                         stats.clone(),
                         pool_state.clone(),
-                        true,
                     );
                 }
             }
@@ -546,6 +545,24 @@ async fn serve_inner(
     outcome
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataExit {
+    /// 连接被正常关闭或缩容，任务应退出，不再补建。
+    Retired,
+    /// 连接曾成功建立，随后正常断开；稳定运行后重置退避。
+    Closed,
+    /// 握手、Attach 或协议失败，保留当前退避并继续重试。
+    Failed,
+}
+
+fn data_goaway_exit(code: GoAwayCode) -> DataExit {
+    if code == GoAwayCode::ScaleDown {
+        DataExit::Retired
+    } else {
+        DataExit::Failed
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_data_task(
     pool: &mut tokio::task::JoinSet<()>,
@@ -555,23 +572,37 @@ fn spawn_data_task(
     shutdown: Arc<Notify>,
     stats: Arc<PoolStats>,
     pool_state: Arc<PoolState>,
-    delay: bool,
 ) {
     pool.spawn(async move {
-        if delay {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-        if let Err(error) = run_data_connection(
-            config,
-            session_id,
-            attach_token,
-            shutdown,
-            stats,
-            pool_state,
-        )
-        .await
-        {
-            eprintln!("数据连接结束：{error:#}");
+        // 每个池槽独立维护退避，避免一条坏连接拖慢其余连接。
+        let mut backoff = ReconnectBackoff::new();
+        loop {
+            let started = Instant::now();
+            match run_data_connection(
+                config.clone(),
+                session_id,
+                attach_token,
+                shutdown.clone(),
+                stats.clone(),
+                pool_state.clone(),
+            )
+            .await
+            {
+                Ok(DataExit::Retired) => break,
+                Ok(DataExit::Closed) => {
+                    if started.elapsed() >= DATA_CONNECTION_STABLE {
+                        backoff.reset();
+                    }
+                }
+                Ok(DataExit::Failed) => {}
+                Err(error) => eprintln!("数据连接结束：{error:#}"),
+            }
+
+            let delay = backoff.next_delay();
+            tokio::select! {
+                _ = shutdown.notified() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
     });
 }
@@ -583,7 +614,7 @@ async fn run_data_connection(
     shutdown: Arc<Notify>,
     stats: Arc<PoolStats>,
     pool_state: Arc<PoolState>,
-) -> Result<()> {
+) -> Result<DataExit> {
     let (established, data_cipher, data_read, data_write) = connect_handshake(&config).await?;
     let (data_seal, data_open) = data_cipher.split();
     let data_max = data_open.max_frame();
@@ -1047,7 +1078,7 @@ async fn data_loop(
     active_streams: Arc<AtomicU32>,
     admission: Arc<Admission>,
     admission_notify: Arc<Notify>,
-) -> Result<()> {
+) -> Result<DataExit> {
     let data = Arc::new(DataConnection {
         connection: connection.clone(),
         streams: Mutex::new(HashMap::new()),
@@ -1074,6 +1105,10 @@ async fn data_loop(
     .await;
     connection.shutdown();
     data.close_streams();
+    if connection.draining.load(Ordering::Relaxed) {
+        // 缩容/主动下线：服务端关闭后不再补建该槽位。
+        return Ok(DataExit::Retired);
+    }
     result
 }
 
@@ -1084,16 +1119,25 @@ async fn data_loop_inner(
     mut read: FramedRead,
     mut open: SessionOpen,
     shutdown: Arc<Notify>,
-) -> Result<()> {
+) -> Result<DataExit> {
+    let exit;
     loop {
         if connection.closed.load(Ordering::Relaxed) {
+            exit = DataExit::Retired;
             break;
         }
         tokio::select! {
-            _ = shutdown.notified() => break,
-            _ = connection.notify.notified() => break,
+            _ = shutdown.notified() => {
+                exit = DataExit::Retired;
+                break;
+            }
+            _ = connection.notify.notified() => {
+                exit = DataExit::Retired;
+                break;
+            }
             frame = read_frame(&mut read, &mut open) => {
                 let Ok(frame) = frame else {
+                    exit = DataExit::Closed;
                     break;
                 };
                 match frame.frame_type() {
@@ -1187,7 +1231,11 @@ async fn data_loop_inner(
                         }
                     }
                     FrameType::Pong => {}
-                    FrameType::GoAway => break,
+                    FrameType::GoAway => {
+                        let goaway = srcp_core::session::GoAway::decode(frame.payload())?;
+                        exit = data_goaway_exit(goaway.code);
+                        break;
+                    }
                     other => {
                         let goaway = srcp_core::session::GoAway {
                             code: GoAwayCode::ProtocolError,
@@ -1203,7 +1251,7 @@ async fn data_loop_inner(
         }
     }
 
-    Ok(())
+    Ok(exit)
 }
 
 async fn handle_open(
@@ -1526,6 +1574,19 @@ async fn stream_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_goaway_exit_distinguishes_scale_down() {
+        assert_eq!(data_goaway_exit(GoAwayCode::ScaleDown), DataExit::Retired);
+        for code in [
+            GoAwayCode::AuthFailed,
+            GoAwayCode::Overload,
+            GoAwayCode::ProtocolError,
+            GoAwayCode::Normal,
+        ] {
+            assert_eq!(data_goaway_exit(code), DataExit::Failed);
+        }
+    }
 
     #[test]
     fn reconnect_backoff_grows_with_jitter_and_resets() {
