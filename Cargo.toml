@@ -26,6 +26,7 @@ zeroize = { version = "1", features = ["derive"] }
 zstd = { version = "0.13", default-features = false }
 
 srcp-core = { path = "srcp-core" }
+srcp-proxy = { path = "srcp-proxy" }
 srcp-transport = { path = "srcp-transport", default-features = false }
 
 tokio = { version = "1", default-features = false }

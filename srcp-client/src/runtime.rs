@@ -21,11 +21,12 @@ use srcp_core::session::{
     Attach, Open, OpenAck, Ping, Register, RegisterAck, RegisterEntry, SessionCipher, SessionOpen,
     SessionSeal,
 };
+use srcp_core::udp::{DatagramReassembler, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{FramedRead, FramedStream, FramedWrite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{interval, timeout};
 
@@ -237,6 +238,7 @@ async fn read_frame(read: &mut FramedRead, open: &mut SessionOpen) -> CoreResult
 
 struct Outbound {
     frame_type: FrameType,
+    flags: u8,
     stream_id: u32,
     payload: Vec<u8>,
 }
@@ -260,6 +262,17 @@ struct Connection {
 
 impl Connection {
     async fn send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) -> bool {
+        self.send_with_flags(frame_type, 0, stream_id, payload)
+            .await
+    }
+
+    async fn send_with_flags(
+        &self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
@@ -272,6 +285,7 @@ impl Connection {
             .tx
             .send(WriterMessage::Frame(Outbound {
                 frame_type,
+                flags,
                 stream_id,
                 payload,
             }))
@@ -284,6 +298,16 @@ impl Connection {
     }
 
     fn try_send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) {
+        self.try_send_with_flags(frame_type, 0, stream_id, payload);
+    }
+
+    fn try_send_with_flags(
+        &self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) {
         let is_data = frame_type == FrameType::Data;
         let len = payload.len() as u64;
         if is_data {
@@ -293,6 +317,7 @@ impl Connection {
             .tx
             .try_send(WriterMessage::Frame(Outbound {
                 frame_type,
+                flags,
                 stream_id,
                 payload,
             }))
@@ -330,7 +355,12 @@ async fn write_message(
 ) -> bool {
     match message {
         WriterMessage::Frame(frame) => {
-            match seal.seal(frame.frame_type, 0, frame.stream_id, &frame.payload) {
+            match seal.seal(
+                frame.frame_type,
+                frame.flags,
+                frame.stream_id,
+                &frame.payload,
+            ) {
                 Ok(frame) => write.write_frame(&frame).await.is_ok(),
                 Err(error) => {
                     eprintln!("客户端加密失败：{error}");
@@ -394,7 +424,7 @@ async fn serve_inner(
         .map(|tunnel| RegisterEntry {
             user: tunnel.user.clone(),
             name: tunnel.name.clone(),
-            proto: Proto::Tcp,
+            proto: tunnel.proto,
             remote_port: 0,
         })
         .collect();
@@ -829,6 +859,7 @@ async fn control_loop(
 #[derive(Debug)]
 enum StreamEvent {
     Data { bytes: Vec<u8>, lease: BudgetLease },
+    Datagram { bytes: Vec<u8>, lease: BudgetLease },
     WindowUpdate(u32),
     Close(Close),
     Closed,
@@ -928,7 +959,9 @@ struct DataConnection {
 
 struct StreamSlot {
     tx: mpsc::Sender<StreamEvent>,
+    proto: Proto,
     recv_window: u32,
+    reassembly: Option<DatagramReassembler>,
 }
 
 impl DataConnection {
@@ -971,6 +1004,9 @@ impl DataConnection {
         let Some(slot) = streams.get_mut(&stream_id) else {
             return Err(Error::InvalidStreamState("Data 指向不存在的流"));
         };
+        if slot.proto != Proto::Tcp {
+            return Err(Error::FrameNotAllowed(FrameType::Data));
+        }
         if *connection < amount || slot.recv_window < amount {
             return Err(Error::FlowControl);
         }
@@ -997,7 +1033,7 @@ impl DataConnection {
         (stream_grant, connection_grant)
     }
 
-    fn insert_stream(&self, stream_id: u32, tx: mpsc::Sender<StreamEvent>) -> bool {
+    fn insert_stream(&self, stream_id: u32, proto: Proto, tx: mpsc::Sender<StreamEvent>) -> bool {
         let mut streams = self.streams.lock().expect("streams 锁");
         if streams.contains_key(&stream_id) {
             return false;
@@ -1006,13 +1042,45 @@ impl DataConnection {
             stream_id,
             StreamSlot {
                 tx,
+                proto,
                 recv_window: self.stream_recv_initial,
+                reassembly: (proto == Proto::Udp).then(DatagramReassembler::new),
             },
         );
         drop(streams);
         self.stats.active_streams.fetch_add(1, Ordering::Relaxed);
         self.active_streams.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    fn stream_proto(&self, stream_id: u32) -> Option<Proto> {
+        self.streams
+            .lock()
+            .expect("streams 锁")
+            .get(&stream_id)
+            .map(|slot| slot.proto)
+    }
+
+    /// 推进一个 `Datagram` 分片；收齐时返回完整数据报。
+    fn push_datagram(
+        &self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> CoreResult<Option<Vec<u8>>> {
+        let mut streams = self.streams.lock().expect("streams 锁");
+        let Some(slot) = streams.get_mut(&stream_id) else {
+            return Err(Error::InvalidStreamState("Datagram 指向不存在的流"));
+        };
+        if slot.proto != Proto::Udp {
+            return Err(Error::FrameNotAllowed(FrameType::Datagram));
+        }
+        let Some(reassembly) = slot.reassembly.as_mut() else {
+            return Err(Error::InvalidStreamState("UDP 流缺少重组器"));
+        };
+        let first = flags & srcp_core::frame::flags::DATAGRAM_FIRST != 0;
+        let last = flags & srcp_core::frame::flags::DATAGRAM_LAST != 0;
+        reassembly.push(first, last, payload)
     }
 
     fn remove_stream(&self, stream_id: u32) {
@@ -1036,6 +1104,13 @@ impl DataConnection {
                 .fetch_sub(count, Ordering::Relaxed);
             self.active_streams.fetch_sub(count, Ordering::Relaxed);
         }
+    }
+
+    fn try_admission(&self, amount: u32) -> Option<BudgetLease> {
+        self.admission.try_lease(amount).map(|lease| BudgetLease {
+            lease: Some(lease),
+            notify: self.admission_notify.clone(),
+        })
     }
 
     async fn acquire_admission(&self, amount: u32) -> BudgetLease {
@@ -1195,6 +1270,42 @@ async fn data_loop_inner(
                             data.remove_stream(stream_id);
                         }
                     }
+                    FrameType::Datagram => {
+                        let stream_id = frame.stream_id();
+                        match data.push_datagram(
+                            stream_id,
+                            frame.header().flags(),
+                            frame.payload(),
+                        ) {
+                            Ok(Some(bytes)) => {
+                                if let Some(tx) = data.stream_tx(stream_id) {
+                                    let Some(lease) =
+                                        data.try_admission(bytes.len() as u32)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Err(error) = tx.try_send(StreamEvent::Datagram {
+                                        bytes,
+                                        lease,
+                                    }) && matches!(
+                                        error,
+                                        mpsc::error::TrySendError::Closed(_)
+                                    ) {
+                                        data.remove_stream(stream_id);
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                send_connection_goaway(
+                                    &connection,
+                                    GoAwayCode::ProtocolError,
+                                    &error.to_string(),
+                                );
+                                return Err(error.into());
+                            }
+                        }
+                    }
                     FrameType::WindowUpdate => {
                         let delta = decode_window_update(frame.payload())?;
                         if frame.stream_id() == 0 {
@@ -1206,6 +1317,14 @@ async fn data_loop_inner(
                                 );
                                 return Err(error.into());
                             }
+                        } else if data.stream_proto(frame.stream_id()) == Some(Proto::Udp) {
+                            let error = Error::FrameNotAllowed(FrameType::WindowUpdate);
+                            send_connection_goaway(
+                                &connection,
+                                GoAwayCode::ProtocolError,
+                                "UDP 流不接受 WindowUpdate",
+                            );
+                            return Err(error.into());
                         } else if let Some(tx) = data.stream_tx(frame.stream_id()) {
                             let _ = tx.try_send(StreamEvent::WindowUpdate(delta));
                         }
@@ -1260,14 +1379,17 @@ async fn handle_open(
     open: Open,
     stream_id: u32,
 ) -> Result<()> {
-    if open.proto != Proto::Tcp {
-        send_open_error(&data, stream_id, Status::BadProto).await;
-        return Ok(());
-    }
     let Some(tunnel) = config.tunnel(&open.user, &open.tunnel) else {
         send_open_error(&data, stream_id, Status::UnknownTunnel).await;
         return Ok(());
     };
+    if open.proto != tunnel.proto {
+        send_open_error(&data, stream_id, Status::BadProto).await;
+        return Ok(());
+    }
+    if open.proto == Proto::Udp {
+        return handle_open_udp(data, open, stream_id, tunnel).await;
+    }
 
     let mut proxy_header = Vec::new();
     if tunnel.proxy_protocol.is_enabled() {
@@ -1325,7 +1447,7 @@ async fn handle_open(
     }
 
     let (tx, rx) = mpsc::channel(64);
-    if !data.insert_stream(stream_id, tx) {
+    if !data.insert_stream(stream_id, Proto::Tcp, tx) {
         let _ = data
             .connection
             .send(
@@ -1349,6 +1471,222 @@ async fn handle_open(
 
     stream_relay(data, stream_id, target, rx).await;
     Ok(())
+}
+
+async fn handle_open_udp(
+    data: Arc<DataConnection>,
+    open: Open,
+    stream_id: u32,
+    tunnel: &crate::config::Tunnel,
+) -> Result<()> {
+    let bind = if tunnel.target.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let socket = match UdpSocket::bind(bind).await {
+        Ok(socket) => socket,
+        Err(error) => {
+            eprintln!(
+                "conn={} stream={stream_id} 绑定 UDP socket 失败：{error}",
+                data.connection.id
+            );
+            send_open_error(&data, stream_id, Status::TargetUnreachable).await;
+            return Ok(());
+        }
+    };
+    if let Err(error) = socket.connect(tunnel.target).await {
+        eprintln!(
+            "conn={} stream={stream_id} connect UDP 目标 {} 失败：{error}",
+            data.connection.id, tunnel.target
+        );
+        send_open_error(&data, stream_id, Status::TargetUnreachable).await;
+        return Ok(());
+    }
+
+    let mut proxy_header = Vec::new();
+    if tunnel.proxy_protocol.is_enabled() {
+        let source = open.src_addr.to_socket_addr();
+        let Some(destination) = normalize_destination(source, open.dst_addr.to_socket_addr())
+        else {
+            send_open_error(&data, stream_id, Status::ProtocolError).await;
+            return Ok(());
+        };
+        if let Err(error) = srcp_proxy::encode(
+            tunnel.proxy_protocol,
+            ProxyKind::Datagram,
+            source,
+            destination,
+            &mut proxy_header,
+        ) {
+            eprintln!(
+                "conn={} stream={stream_id} 构造 UDP PROXY 头失败：{error}（src={source}, dst={destination}）",
+                data.connection.id
+            );
+            send_open_error(&data, stream_id, Status::ProtocolError).await;
+            return Ok(());
+        }
+    }
+    let max_business = tunnel
+        .udp
+        .max_datagram
+        .min(srcp_core::udp::MAX_DATAGRAM.saturating_sub(proxy_header.len()));
+
+    let (tx, rx) = mpsc::channel(64);
+    if !data.insert_stream(stream_id, Proto::Udp, tx) {
+        let _ = data
+            .connection
+            .send(
+                FrameType::Close,
+                stream_id,
+                Close::rst(Status::ProtocolError).encode().to_vec(),
+            )
+            .await;
+        return Ok(());
+    }
+
+    let ack = OpenAck { status: Status::Ok };
+    if !data
+        .connection
+        .send(FrameType::OpenAck, stream_id, ack.encode().to_vec())
+        .await
+    {
+        data.remove_stream(stream_id);
+        return Ok(());
+    }
+
+    udp_relay(
+        data,
+        stream_id,
+        socket,
+        proxy_header,
+        rx,
+        tunnel.udp,
+        max_business,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn udp_relay(
+    data: Arc<DataConnection>,
+    stream_id: u32,
+    socket: UdpSocket,
+    proxy_header: Vec<u8>,
+    mut rx: mpsc::Receiver<StreamEvent>,
+    udp: crate::config::UdpConfig,
+    max_business: usize,
+) {
+    let mut buf = vec![0u8; srcp_core::udp::MAX_DATAGRAM];
+    let mut last_activity = Instant::now();
+    let mut close_status: Option<Status> = None;
+
+    loop {
+        if data.connection.closed.load(Ordering::Relaxed) {
+            break;
+        }
+        let deadline = last_activity + udp.idle_timeout;
+        tokio::select! {
+            _ = data.connection.notify.notified() => break,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                close_status = Some(Status::IdleTimeout);
+                break;
+            }
+            event = rx.recv() => {
+                match event {
+                    Some(StreamEvent::Datagram { bytes, lease }) => {
+                        last_activity = Instant::now();
+                        if bytes.len() > max_business {
+                            continue;
+                        }
+                        let mut out = Vec::with_capacity(proxy_header.len() + bytes.len());
+                        out.extend_from_slice(&proxy_header);
+                        out.extend_from_slice(&bytes);
+                        if out.len() > srcp_core::udp::MAX_DATAGRAM {
+                            continue;
+                        }
+                        drop(lease);
+                        if let Err(error) = socket.send(&out).await {
+                            eprintln!(
+                                "conn={} stream={stream_id} 写 UDP 目标 {} 失败：{error}",
+                                data.connection.id, socket.peer_addr().map_or_else(|_| "?".to_owned(), |addr| addr.to_string())
+                            );
+                            close_status = Some(Status::TargetUnreachable);
+                            break;
+                        }
+                    }
+                    Some(StreamEvent::Close(_)) => break,
+                    Some(StreamEvent::Closed) | None => break,
+                    Some(StreamEvent::Data { .. }) => {
+                        close_status = Some(Status::ProtocolError);
+                        break;
+                    }
+                    Some(StreamEvent::WindowUpdate(_)) => {}
+                }
+            }
+            result = socket.recv(&mut buf) => {
+                match result {
+                    Ok(n) => {
+                        last_activity = Instant::now();
+                        if n > max_business {
+                            continue;
+                        }
+                        if !send_datagram(&data.connection, stream_id, &buf[..n], data.connection.max_frame).await {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "conn={} stream={stream_id} 读 UDP 目标失败：{error}",
+                            data.connection.id
+                        );
+                        close_status = Some(Status::TargetUnreachable);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(status) = close_status
+        && !data.connection.closed.load(Ordering::Relaxed)
+    {
+        let _ = data
+            .connection
+            .send(
+                FrameType::Close,
+                stream_id,
+                Close::rst(status).encode().to_vec(),
+            )
+            .await;
+    }
+    data.remove_stream(stream_id);
+}
+
+async fn send_datagram(
+    connection: &Connection,
+    stream_id: u32,
+    payload: &[u8],
+    max_frame: u32,
+) -> bool {
+    let Ok(parts) = fragments(payload, max_frame as usize) else {
+        return false;
+    };
+    for part in parts {
+        if !connection
+            .send_with_flags(
+                FrameType::Datagram,
+                part.flags(),
+                stream_id,
+                part.payload.to_vec(),
+            )
+            .await
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// 归一化 IPv4-mapped 地址；目的 IP 未指定时按源地址族补全。
@@ -1509,6 +1847,11 @@ async fn stream_relay(
                         }
                         remote_done = true;
                         let _ = target_write.shutdown().await;
+                    }
+                    Some(StreamEvent::Datagram { .. }) => {
+                        close_status = Status::ProtocolError;
+                        reset = true;
+                        break;
                     }
                     Some(StreamEvent::Closed) | None => {
                         reset = true;

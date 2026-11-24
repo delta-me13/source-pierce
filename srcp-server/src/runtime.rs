@@ -1,7 +1,7 @@
 //! P1 服务端运行时：控制连接、数据连接池、三层流控、入口转发与出口 PP。
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,11 +21,12 @@ use srcp_core::session::{
     Attach, MAX_TUNNELS, Open, Ping, Register, RegisterAck, RegisterAckEntry, SessionCipher,
     SessionOpen, SessionSeal,
 };
+use srcp_core::udp::{DatagramReassembler, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{FramedRead, FramedStream, FramedWrite};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::time::{interval, timeout};
 
@@ -59,21 +60,78 @@ pub fn run(config: Config) -> Result<()> {
     runtime.block_on(serve(config))
 }
 
+type TcpTunnelListener = (Arc<Tunnel>, tokio::net::TcpListener, bool);
+type UdpTunnelSocket = (Arc<Tunnel>, Arc<UdpSocket>, bool);
+
+async fn bind_tunnel_port(
+    tcp: &mut Vec<TcpTunnelListener>,
+    udp: &mut Vec<UdpTunnelSocket>,
+    tunnel: Arc<Tunnel>,
+    port: u16,
+    ingress_pp: bool,
+) -> Result<()> {
+    let address = SocketAddr::new(tunnel.bind, port);
+    let label = if ingress_pp { "pp" } else { "direct" };
+    match tunnel.proto {
+        Proto::Tcp => {
+            let listener = tokio::net::TcpListener::bind(address)
+                .await
+                .with_context(|| format!("预绑定 TCP 隧道端口 {address} 失败"))?;
+            println!(
+                "隧道 {}/{} tcp:{port} ({label}) (client_id={})",
+                tunnel.user, tunnel.name, tunnel.client_id
+            );
+            tcp.push((tunnel, listener, ingress_pp));
+        }
+        Proto::Udp => {
+            let socket = UdpSocket::bind(address)
+                .await
+                .with_context(|| format!("预绑定 UDP 隧道端口 {address} 失败"))?;
+            println!(
+                "隧道 {}/{} udp:{port} ({label}) (client_id={})",
+                tunnel.user, tunnel.name, tunnel.client_id
+            );
+            udp.push((tunnel, Arc::new(socket), ingress_pp));
+        }
+    }
+    Ok(())
+}
+
 async fn serve(config: Config) -> Result<()> {
     let app = Arc::new(App::new(config));
+    if !app.config.trusted_proxies.is_empty() {
+        println!(
+            "入口 PROXY protocol 可信网段：{} 个",
+            app.config.trusted_proxies.networks().len()
+        );
+    }
 
     // ADR-0014：公网隧道端口在启动时预绑定，失败即启动失败。
+    // 入口 PP 可以占用 remote_port 本身，或额外绑定一个 proxy_protocol_port。
     let mut tunnel_listeners = Vec::new();
+    let mut udp_tunnels = Vec::new();
     for tunnel in &app.config.tunnels {
-        let address = SocketAddr::new(tunnel.bind, tunnel.remote_port);
-        let listener = tokio::net::TcpListener::bind(address)
-            .await
-            .with_context(|| format!("预绑定隧道端口 {address} 失败"))?;
-        println!(
-            "隧道 {}/{} tcp:{} (client_id={})",
-            tunnel.user, tunnel.name, tunnel.remote_port, tunnel.client_id
-        );
-        tunnel_listeners.push((Arc::new(tunnel.clone()), listener));
+        let tunnel = Arc::new(tunnel.clone());
+        let primary_pp = tunnel.proxy_protocol != srcp_proxy::ProxyProtocol::Off
+            && tunnel.proxy_protocol_port.is_none();
+        bind_tunnel_port(
+            &mut tunnel_listeners,
+            &mut udp_tunnels,
+            tunnel.clone(),
+            tunnel.remote_port,
+            primary_pp,
+        )
+        .await?;
+        if let Some(port) = tunnel.proxy_protocol_port {
+            bind_tunnel_port(
+                &mut tunnel_listeners,
+                &mut udp_tunnels,
+                tunnel.clone(),
+                port,
+                true,
+            )
+            .await?;
+        }
     }
 
     // 同一 TCP 地址的多个 identity 合并到一个监听器。
@@ -102,10 +160,17 @@ async fn serve(config: Config) -> Result<()> {
         control_listeners.push((address, listener, identities));
     }
 
-    for (tunnel, listener) in tunnel_listeners {
+    for (tunnel, listener, ingress_pp) in tunnel_listeners {
         let app = app.clone();
         tokio::spawn(async move {
-            run_tunnel_listener(app, tunnel, listener).await;
+            run_tunnel_listener(app, tunnel, listener, ingress_pp).await;
+        });
+    }
+
+    for (tunnel, socket, ingress_pp) in udp_tunnels {
+        let app = app.clone();
+        tokio::spawn(async move {
+            run_udp_tunnel(app, tunnel, socket, ingress_pp).await;
         });
     }
 
@@ -437,6 +502,7 @@ impl Session {
 enum Outbound {
     Frame {
         frame_type: FrameType,
+        flags: u8,
         stream_id: u32,
         payload: Vec<u8>,
     },
@@ -468,7 +534,9 @@ struct DataConnection {
 
 struct StreamSlot {
     tx: mpsc::Sender<StreamEvent>,
+    proto: Proto,
     recv_window: u32,
+    reassembly: Option<DatagramReassembler>,
 }
 
 impl DataConnection {
@@ -516,6 +584,9 @@ impl DataConnection {
         let Some(slot) = streams.get_mut(&stream_id) else {
             return Err(Error::InvalidStreamState("Data 指向不存在的流"));
         };
+        if slot.proto != Proto::Tcp {
+            return Err(Error::FrameNotAllowed(FrameType::Data));
+        }
         if *connection < amount || slot.recv_window < amount {
             return Err(Error::FlowControl);
         }
@@ -543,7 +614,7 @@ impl DataConnection {
         (stream_grant, connection_grant)
     }
 
-    fn allocate(&self, tx: mpsc::Sender<StreamEvent>) -> Option<u32> {
+    fn allocate(&self, tx: mpsc::Sender<StreamEvent>, proto: Proto) -> Option<u32> {
         let mut current = self.next_stream.load(Ordering::Relaxed);
         loop {
             if current >= MAX_STREAM_ID {
@@ -561,7 +632,9 @@ impl DataConnection {
                         next,
                         StreamSlot {
                             tx,
+                            proto,
                             recv_window: self.stream_recv_initial,
+                            reassembly: (proto == Proto::Udp).then(DatagramReassembler::new),
                         },
                     );
                     return Some(next);
@@ -571,9 +644,47 @@ impl DataConnection {
         }
     }
 
+    fn stream_proto(&self, stream_id: u32) -> Option<Proto> {
+        self.streams
+            .lock()
+            .expect("streams 锁")
+            .get(&stream_id)
+            .map(|slot| slot.proto)
+    }
+
+    /// 推进一个 `Datagram` 分片；收齐时返回完整数据报。
+    fn push_datagram(
+        &self,
+        stream_id: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> CoreResult<Option<Vec<u8>>> {
+        let mut streams = self.streams.lock().expect("streams 锁");
+        let Some(slot) = streams.get_mut(&stream_id) else {
+            return Err(Error::InvalidStreamState("Datagram 指向不存在的流"));
+        };
+        if slot.proto != Proto::Udp {
+            return Err(Error::FrameNotAllowed(FrameType::Datagram));
+        }
+        let Some(reassembly) = slot.reassembly.as_mut() else {
+            return Err(Error::InvalidStreamState("UDP 流缺少重组器"));
+        };
+        let first = flags & srcp_core::frame::flags::DATAGRAM_FIRST != 0;
+        let last = flags & srcp_core::frame::flags::DATAGRAM_LAST != 0;
+        reassembly.push(first, last, payload)
+    }
+
     fn remove_stream(&self, stream_id: u32) {
         self.streams.lock().expect("streams 锁").remove(&stream_id);
         self.stream_notify.notify_waiters();
+    }
+
+    /// 非阻塞占用本地准入额度；UDP 队列满时直接丢弃。
+    fn try_admission(&self, amount: u32) -> Option<BudgetLease> {
+        self.admission.try_lease(amount).map(|lease| BudgetLease {
+            lease: Some(lease),
+            notify: self.admission_notify.clone(),
+        })
     }
 
     /// 等待并占用本地准入额度；额度释放时由 `admission_notify` 唤醒。
@@ -591,12 +702,24 @@ impl DataConnection {
     }
 
     async fn send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) -> bool {
+        self.send_with_flags(frame_type, 0, stream_id, payload)
+            .await
+    }
+
+    async fn send_with_flags(
+        &self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
         self.tx
             .send(Outbound::Frame {
                 frame_type,
+                flags,
                 stream_id,
                 payload,
             })
@@ -605,8 +728,19 @@ impl DataConnection {
     }
 
     fn try_send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) {
+        self.try_send_with_flags(frame_type, 0, stream_id, payload);
+    }
+
+    fn try_send_with_flags(
+        &self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) {
         let _ = self.tx.try_send(Outbound::Frame {
             frame_type,
+            flags,
             stream_id,
             payload,
         });
@@ -648,6 +782,7 @@ impl Drop for BudgetLease {
 enum StreamEvent {
     OpenAck(Status),
     Data { bytes: Vec<u8>, lease: BudgetLease },
+    Datagram { bytes: Vec<u8>, lease: BudgetLease },
     WindowUpdate(u32),
     Close(Close),
     Closed,
@@ -783,6 +918,7 @@ async fn handle_connection(
                 let _ = tx
                     .send(Outbound::Frame {
                         frame_type: frame.frame_type(),
+                        flags: 0,
                         stream_id: 0,
                         payload: frame.payload().to_vec(),
                     })
@@ -919,9 +1055,10 @@ async fn write_outbound(
     match outbound {
         Outbound::Frame {
             frame_type,
+            flags,
             stream_id,
             payload,
-        } => match seal.seal(frame_type, 0, stream_id, &payload) {
+        } => match seal.seal(frame_type, flags, stream_id, &payload) {
             Ok(frame) => write.write_frame(&frame).await.is_ok(),
             Err(error) => {
                 eprintln!("加密失败：{error}");
@@ -1031,6 +1168,7 @@ async fn handle_control(
                         if let Ok(frame) = ack.to_frame()
                             && tx.send(Outbound::Frame {
                                 frame_type: frame.frame_type(),
+                                flags: 0,
                                 stream_id: 0,
                                 payload: frame.payload().to_vec(),
                             }).await.is_err()
@@ -1050,6 +1188,7 @@ async fn handle_control(
                         {
                             let _ = tx.try_send(Outbound::Frame {
                                 frame_type: frame.frame_type(),
+                                flags: 0,
                                 stream_id: 0,
                                 payload: frame.payload().to_vec(),
                             });
@@ -1077,6 +1216,7 @@ async fn handle_control(
                 if let Ok(frame) = ping.to_frame(FrameType::Ping)
                     && tx.send(Outbound::Frame {
                         frame_type: frame.frame_type(),
+                        flags: 0,
                         stream_id: 0,
                         payload: frame.payload().to_vec(),
                     }).await.is_err()
@@ -1140,13 +1280,13 @@ fn register_batch(
     for entry in &register.entries {
         let status = if !token.users.iter().any(|user| user == &entry.user) {
             Status::Unauthorized
-        } else if entry.proto != Proto::Tcp {
-            Status::BadProto
         } else if let Some(tunnel) = app
             .config
             .tunnel(&token.client_id, &entry.user, &entry.name)
         {
-            if entry.remote_port != 0 && entry.remote_port != tunnel.remote_port {
+            if entry.proto != tunnel.proto {
+                Status::BadProto
+            } else if entry.remote_port != 0 && entry.remote_port != tunnel.remote_port {
                 Status::PortConflict
             } else {
                 Status::Ok
@@ -1200,6 +1340,7 @@ async fn send_goaway(tx: &mpsc::Sender<Outbound>, code: GoAwayCode, reason: &str
         let _ = tx
             .send(Outbound::Frame {
                 frame_type: frame.frame_type(),
+                flags: 0,
                 stream_id: 0,
                 payload: frame.payload().to_vec(),
             })
@@ -1378,6 +1519,42 @@ async fn data_loop(
                             connection.remove_stream(stream_id);
                         }
                     }
+                    FrameType::Datagram => {
+                        let stream_id = frame.stream_id();
+                        match connection.push_datagram(
+                            stream_id,
+                            frame.header().flags(),
+                            frame.payload(),
+                        ) {
+                            Ok(Some(bytes)) => {
+                                if let Some(tx) = connection.stream_tx(stream_id) {
+                                    let Some(lease) =
+                                        connection.try_admission(bytes.len() as u32)
+                                    else {
+                                        continue;
+                                    };
+                                    if let Err(error) = tx.try_send(StreamEvent::Datagram {
+                                        bytes,
+                                        lease,
+                                    }) && matches!(
+                                        error,
+                                        mpsc::error::TrySendError::Closed(_)
+                                    ) {
+                                        connection.remove_stream(stream_id);
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                send_connection_goaway(
+                                    connection,
+                                    GoAwayCode::ProtocolError,
+                                    &error.to_string(),
+                                );
+                                return Err(error);
+                            }
+                        }
+                    }
                     FrameType::WindowUpdate => {
                         let delta = decode_window_update(frame.payload())?;
                         if frame.stream_id() == 0 {
@@ -1389,6 +1566,14 @@ async fn data_loop(
                                 );
                                 return Err(error);
                             }
+                        } else if connection.stream_proto(frame.stream_id()) == Some(Proto::Udp) {
+                            let error = Error::FrameNotAllowed(FrameType::WindowUpdate);
+                            send_connection_goaway(
+                                connection,
+                                GoAwayCode::ProtocolError,
+                                "UDP 流不接受 WindowUpdate",
+                            );
+                            return Err(error);
                         } else if let Some(tx) = connection.stream_tx(frame.stream_id()) {
                             let _ = tx.try_send(StreamEvent::WindowUpdate(delta));
                         }
@@ -1449,24 +1634,518 @@ async fn data_loop(
     }
 }
 
+struct UdpTunnel {
+    tunnel: Arc<Tunnel>,
+    socket: Arc<UdpSocket>,
+    flows: Mutex<HashMap<SocketAddr, Arc<UdpFlow>>>,
+    dropped: AtomicU64,
+}
+
+struct UdpFlow {
+    tunnel: Arc<UdpTunnel>,
+    /// 映射键：入口 PP 解析出的真实访客地址。
+    visitor: SocketAddr,
+    /// 实际回包地址：入口 PP 下是反代/LB 的地址。
+    reply: SocketAddr,
+    /// 入口 PP 提供的原始目的地址。
+    dst_override: Option<SocketAddr>,
+    tx: mpsc::Sender<QueuedDatagram>,
+    queued_bytes: AtomicU64,
+    last_activity: Mutex<Instant>,
+    rate: Mutex<RateBucket>,
+}
+
+struct QueuedDatagram {
+    bytes: Vec<u8>,
+    _lease: AdmissionLease,
+}
+
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl UdpFlow {
+    fn enqueue(&self, bytes: Vec<u8>, lease: AdmissionLease) -> bool {
+        let len = bytes.len() as u64;
+        let limit = self.tunnel.tunnel.udp.queue_bytes;
+        let mut current = self.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(len) else {
+                return false;
+            };
+            if next > limit {
+                return false;
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        match self.tx.try_send(QueuedDatagram {
+            bytes,
+            _lease: lease,
+        }) {
+            Ok(()) => {
+                *self.last_activity.lock().expect("last_activity 锁") = Instant::now();
+                true
+            }
+            Err(_) => {
+                self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn release(&self, len: usize) {
+        self.queued_bytes.fetch_sub(len as u64, Ordering::Relaxed);
+    }
+
+    /// 每流令牌桶；`pps=0` 表示不限制。
+    fn allow(&self, pps: u32) -> bool {
+        if pps == 0 {
+            return true;
+        }
+        let mut bucket = self.rate.lock().expect("rate 锁");
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.last = now;
+        bucket.tokens = (bucket.tokens + elapsed * f64::from(pps)).min(f64::from(pps));
+        if bucket.tokens < 1.0 {
+            return false;
+        }
+        bucket.tokens -= 1.0;
+        true
+    }
+}
+
+async fn run_udp_tunnel(
+    app: Arc<App>,
+    tunnel: Arc<Tunnel>,
+    socket: Arc<UdpSocket>,
+    ingress_pp: bool,
+) {
+    let runtime = Arc::new(UdpTunnel {
+        tunnel: tunnel.clone(),
+        socket,
+        flows: Mutex::new(HashMap::new()),
+        dropped: AtomicU64::new(0),
+    });
+    let mut buf = vec![0u8; srcp_core::udp::MAX_DATAGRAM];
+    loop {
+        let (len, visitor) = match runtime.socket.recv_from(&mut buf).await {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("UDP 隧道 {}/{} 接收失败：{error}", tunnel.user, tunnel.name);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let (visitor, reply, dst_override, payload_start) = if ingress_pp {
+            if !app.config.trusted_proxies.contains(visitor.ip()) {
+                runtime.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let info = match srcp_proxy::parse(&buf[..len], srcp_proxy::ProxyProtocol::V2) {
+                Ok(info) if info.protocol == srcp_proxy::Protocol::Datagram => info,
+                Ok(_) | Err(_) => {
+                    runtime.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            (
+                info.source,
+                visitor,
+                Some(info.destination),
+                info.header_len,
+            )
+        } else {
+            (visitor, visitor, None, 0)
+        };
+        let payload = &buf[payload_start..len];
+        if payload.len() > tunnel.udp.max_datagram {
+            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(session) = app.session_for_client(&tunnel.client_id) else {
+            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+
+        let existing = runtime
+            .flows
+            .lock()
+            .expect("udp flows 锁")
+            .get(&visitor)
+            .cloned();
+        let flow = match existing {
+            Some(flow) => flow,
+            None => match create_udp_flow(
+                app.clone(),
+                runtime.clone(),
+                session.clone(),
+                visitor,
+                reply,
+                dst_override,
+            ) {
+                Some(flow) => flow,
+                None => {
+                    runtime.dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            },
+        };
+
+        if !flow.allow(tunnel.udp.rate_limit_pps) {
+            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(lease) = session.admission.try_lease(payload.len() as u32) else {
+            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if !flow.enqueue(payload.to_vec(), lease) {
+            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn create_udp_flow(
+    app: Arc<App>,
+    tunnel: Arc<UdpTunnel>,
+    session: Arc<Session>,
+    visitor: SocketAddr,
+    reply: SocketAddr,
+    dst_override: Option<SocketAddr>,
+) -> Option<Arc<UdpFlow>> {
+    let mut flows = tunnel.flows.lock().expect("udp flows 锁");
+    if let Some(flow) = flows.get(&visitor) {
+        return Some(flow.clone());
+    }
+    if flows.len() >= tunnel.tunnel.udp.max_flows {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel(tunnel.tunnel.udp.queue_depth);
+    let flow = Arc::new(UdpFlow {
+        tunnel: tunnel.clone(),
+        visitor,
+        reply,
+        dst_override,
+        tx,
+        queued_bytes: AtomicU64::new(0),
+        last_activity: Mutex::new(Instant::now()),
+        rate: Mutex::new(RateBucket {
+            tokens: f64::from(tunnel.tunnel.udp.rate_limit_pps),
+            last: Instant::now(),
+        }),
+    });
+    flows.insert(visitor, flow.clone());
+    drop(flows);
+
+    let task_flow = flow.clone();
+    let task_tunnel = tunnel.clone();
+    srcp_transport::spawn_connection(async move {
+        run_udp_flow(app, task_tunnel, session, task_flow, rx).await;
+    });
+    Some(flow)
+}
+
+async fn run_udp_flow(
+    app: Arc<App>,
+    tunnel: Arc<UdpTunnel>,
+    session: Arc<Session>,
+    flow: Arc<UdpFlow>,
+    mut rx: mpsc::Receiver<QueuedDatagram>,
+) {
+    let visitor = flow.visitor;
+    let result = udp_flow_inner(&app, &tunnel, &session, &flow, &mut rx).await;
+    if let Err(error) = result {
+        eprintln!(
+            "UDP 隧道 {}/{} 访客 {visitor} 流结束：{error:#}",
+            tunnel.tunnel.user, tunnel.tunnel.name
+        );
+    }
+
+    let mut flows = tunnel.flows.lock().expect("udp flows 锁");
+    if flows
+        .get(&visitor)
+        .is_some_and(|current| Arc::ptr_eq(current, &flow))
+    {
+        flows.remove(&visitor);
+    }
+}
+
+async fn udp_flow_inner(
+    _app: &Arc<App>,
+    tunnel: &Arc<UdpTunnel>,
+    session: &Arc<Session>,
+    flow: &Arc<UdpFlow>,
+    rx: &mut mpsc::Receiver<QueuedDatagram>,
+) -> Result<()> {
+    let Some(connection) = session.choose_data() else {
+        anyhow::bail!("没有可用的数据连接");
+    };
+    let (tx, mut stream_rx) = mpsc::channel(64);
+    let Some(stream_id) = connection.allocate(tx, Proto::Udp) else {
+        connection.shutdown();
+        anyhow::bail!("stream_id 耗尽");
+    };
+
+    let dst_addr = flow
+        .dst_override
+        .unwrap_or_else(|| udp_destination(&tunnel.socket, &tunnel.tunnel, flow.visitor));
+    let open = Open {
+        user: tunnel.tunnel.user.clone(),
+        tunnel: tunnel.tunnel.name.clone(),
+        proto: Proto::Udp,
+        src_addr: flow.visitor.into(),
+        dst_addr: dst_addr.into(),
+    };
+    if !connection
+        .send(FrameType::Open, stream_id, open.encode()?)
+        .await
+    {
+        connection.remove_stream(stream_id);
+        anyhow::bail!("发送 Open 失败");
+    }
+
+    match timeout(OPEN_TIMEOUT, stream_rx.recv()).await {
+        Ok(Some(StreamEvent::OpenAck(Status::Ok))) => {}
+        Ok(Some(StreamEvent::OpenAck(status))) => {
+            let _ = connection
+                .send(
+                    FrameType::Close,
+                    stream_id,
+                    Close::rst(status).encode().to_vec(),
+                )
+                .await;
+            connection.remove_stream(stream_id);
+            anyhow::bail!("对端拒绝 UDP 流：{status:?}");
+        }
+        Ok(Some(StreamEvent::Close(close))) => {
+            let _ = close;
+            connection.remove_stream(stream_id);
+            return Ok(());
+        }
+        Ok(Some(_)) => {
+            let _ = connection
+                .send(
+                    FrameType::Close,
+                    stream_id,
+                    Close::rst(Status::ProtocolError).encode().to_vec(),
+                )
+                .await;
+            connection.remove_stream(stream_id);
+            anyhow::bail!("等待 OpenAck 时收到非法事件");
+        }
+        Ok(None) | Err(_) => {
+            let _ = connection
+                .send(
+                    FrameType::Close,
+                    stream_id,
+                    Close::rst(Status::TargetTimeout).encode().to_vec(),
+                )
+                .await;
+            connection.remove_stream(stream_id);
+            anyhow::bail!("UDP OpenAck 超时");
+        }
+    }
+
+    let idle = tunnel.tunnel.udp.idle_timeout;
+    let mut close_sent = false;
+    loop {
+        let deadline = *flow.last_activity.lock().expect("last_activity 锁") + idle;
+        tokio::select! {
+            _ = connection.notify.notified() => break,
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                let _ = connection
+                    .send(
+                        FrameType::Close,
+                        stream_id,
+                        Close::rst(Status::IdleTimeout).encode().to_vec(),
+                    )
+                    .await;
+                close_sent = true;
+                break;
+            }
+            item = rx.recv() => {
+                let Some(item) = item else { break };
+                flow.release(item.bytes.len());
+                if !send_datagram(&connection, stream_id, &item.bytes, connection.max_frame).await {
+                    break;
+                }
+            }
+            event = stream_rx.recv() => {
+                match event {
+                    Some(StreamEvent::Datagram { bytes, lease }) => {
+                        if bytes.len() > tunnel.tunnel.udp.max_datagram {
+                            drop(lease);
+                            continue;
+                        }
+                        *flow.last_activity.lock().expect("last_activity 锁") = Instant::now();
+                        if let Err(error) = tunnel.socket.send_to(&bytes, flow.reply).await {
+                            eprintln!(
+                                "UDP 隧道 {}/{} 发往访客 {} 失败：{error}",
+                                tunnel.tunnel.user, tunnel.tunnel.name, flow.reply
+                            );
+                        }
+                        drop(lease);
+                    }
+                    Some(StreamEvent::Close(_)) => {
+                        close_sent = true;
+                        break;
+                    }
+                    Some(StreamEvent::Closed) | None => break,
+                    Some(StreamEvent::Data { .. }) => {
+                        let _ = connection
+                            .send(
+                                FrameType::Close,
+                                stream_id,
+                                Close::rst(Status::ProtocolError).encode().to_vec(),
+                            )
+                            .await;
+                        close_sent = true;
+                        break;
+                    }
+                    Some(StreamEvent::OpenAck(_)) | Some(StreamEvent::WindowUpdate(_)) => {}
+                }
+            }
+        }
+    }
+
+    if !close_sent {
+        let _ = connection
+            .send(
+                FrameType::Close,
+                stream_id,
+                Close::rst(Status::Canceled).encode().to_vec(),
+            )
+            .await;
+    }
+    connection.remove_stream(stream_id);
+    Ok(())
+}
+
+async fn send_datagram(
+    connection: &DataConnection,
+    stream_id: u32,
+    payload: &[u8],
+    max_frame: u32,
+) -> bool {
+    let Ok(parts) = fragments(payload, max_frame as usize) else {
+        return false;
+    };
+    for part in parts {
+        if !connection
+            .send_with_flags(
+                FrameType::Datagram,
+                part.flags(),
+                stream_id,
+                part.payload.to_vec(),
+            )
+            .await
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn udp_destination(socket: &UdpSocket, tunnel: &Tunnel, visitor: SocketAddr) -> SocketAddr {
+    let local = socket
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::new(tunnel.bind, tunnel.remote_port));
+    let mut ip = normalize_ip(local.ip());
+    if ip.is_unspecified() {
+        ip = if visitor.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+    }
+    if ip.is_ipv4() != visitor.is_ipv4() {
+        ip = if visitor.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+    }
+    SocketAddr::new(ip, local.port())
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(value) => value.to_ipv4_mapped().map_or(IpAddr::V6(value), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 async fn run_tunnel_listener(
     app: Arc<App>,
     tunnel: Arc<Tunnel>,
     listener: tokio::net::TcpListener,
+    ingress_pp: bool,
 ) {
     let local = listener.local_addr().ok();
     loop {
         match srcp_transport::accept(&listener).await {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
                 let Some(session) = app.session_for_client(&tunnel.client_id) else {
                     drop(stream);
                     continue;
                 };
+                if ingress_pp {
+                    let info =
+                        match read_proxy_header(&mut stream, &app.config.trusted_proxies, peer)
+                            .await
+                        {
+                            Ok(info) => info,
+                            Err(error) => {
+                                eprintln!(
+                                    "隧道 {}/{} 入口 PP 解析失败（来源 {peer}）：{error:#}",
+                                    tunnel.user, tunnel.name
+                                );
+                                continue;
+                            }
+                        };
+                    if info.source.ip() != peer.ip() {
+                        eprintln!(
+                            "隧道 {}/{} 入口 PP 声称源 {} 与 socket 源 {peer} 不一致",
+                            tunnel.user, tunnel.name, info.source
+                        );
+                    }
+                    let app = app.clone();
+                    let tunnel = tunnel.clone();
+                    let source = info.source;
+                    let destination = info.destination;
+                    srcp_transport::spawn_connection(async move {
+                        if let Err(error) = handle_visitor(
+                            app,
+                            session,
+                            tunnel,
+                            stream,
+                            source,
+                            local,
+                            Some(destination),
+                        )
+                        .await
+                        {
+                            eprintln!("访客 {source} 结束：{error:#}");
+                        }
+                    });
+                    continue;
+                }
+
                 let app = app.clone();
                 let tunnel = tunnel.clone();
                 srcp_transport::spawn_connection(async move {
                     if let Err(error) =
-                        handle_visitor(app, session, tunnel, stream, peer, local).await
+                        handle_visitor(app, session, tunnel, stream, peer, local, None).await
                     {
                         eprintln!("访客 {peer} 结束：{error:#}");
                     }
@@ -1480,6 +2159,77 @@ async fn run_tunnel_listener(
     }
 }
 
+async fn read_proxy_header(
+    stream: &mut TcpStream,
+    trusted: &crate::trust::TrustedProxies,
+    peer: SocketAddr,
+) -> Result<srcp_proxy::ProxyInfo> {
+    if !trusted.contains(peer.ip()) {
+        anyhow::bail!("源地址不在 trusted_proxies 中");
+    }
+    const SIGNATURE: &[u8; 12] = b"\r\n\r\n\x00\r\nQUIT\n";
+    let header = timeout(Duration::from_secs(5), async {
+        let mut first = [0u8; 12];
+        stream
+            .read_exact(&mut first)
+            .await
+            .context("读取 PP 首部失败")?;
+        if &first == SIGNATURE {
+            let mut fixed = [0u8; 4];
+            stream
+                .read_exact(&mut fixed)
+                .await
+                .context("读取 PP v2 头失败")?;
+            let length = u16::from_be_bytes([fixed[2], fixed[3]]) as usize;
+            if 16 + length > srcp_proxy::MAX_HEADER_LEN {
+                anyhow::bail!("PP v2 头超过 536 字节");
+            }
+            let mut rest = vec![0u8; length];
+            stream
+                .read_exact(&mut rest)
+                .await
+                .context("读取 PP v2 地址失败")?;
+            let mut header = Vec::with_capacity(16 + length);
+            header.extend_from_slice(&first);
+            header.extend_from_slice(&fixed);
+            header.extend_from_slice(&rest);
+            Ok(header)
+        } else if first.starts_with(b"PROXY ") {
+            let mut header = first.to_vec();
+            while !header.ends_with(b"\r\n") {
+                if header.len() >= srcp_proxy::v1::MAX_LEN {
+                    anyhow::bail!("PP v1 头超过 107 字节");
+                }
+                let mut byte = [0u8; 1];
+                stream
+                    .read_exact(&mut byte)
+                    .await
+                    .context("读取 PP v1 头失败")?;
+                header.push(byte[0]);
+            }
+            Ok(header)
+        } else {
+            anyhow::bail!("不是 PROXY protocol 头")
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("读取 PP 头超时"))??;
+
+    let version = if header.starts_with(SIGNATURE) {
+        srcp_proxy::ProxyProtocol::V2
+    } else {
+        srcp_proxy::ProxyProtocol::V1
+    };
+    let info = srcp_proxy::parse(&header, version)?;
+    if info.header_len != header.len() {
+        anyhow::bail!("PP 头长度不一致");
+    }
+    if info.protocol != srcp_proxy::Protocol::Stream {
+        anyhow::bail!("TCP 入口收到 Datagram PP 头");
+    }
+    Ok(info)
+}
+
 async fn handle_visitor(
     _app: Arc<App>,
     session: Arc<Session>,
@@ -1487,18 +2237,18 @@ async fn handle_visitor(
     stream: TcpStream,
     peer: SocketAddr,
     local: Option<SocketAddr>,
+    dst_override: Option<SocketAddr>,
 ) -> Result<()> {
     let Some(connection) = session.choose_data() else {
         drop(stream);
         return Ok(());
     };
-    let dst_addr = stream
-        .local_addr()
-        .ok()
+    let dst_addr = dst_override
+        .or_else(|| stream.local_addr().ok())
         .or(local)
         .unwrap_or_else(|| SocketAddr::new(tunnel.bind, tunnel.remote_port));
     let (tx, mut rx) = mpsc::channel(64);
-    let Some(stream_id) = connection.allocate(tx) else {
+    let Some(stream_id) = connection.allocate(tx, Proto::Tcp) else {
         // stream_id 耗尽后关闭数据连接，由客户端（P1 池）重建。
         connection.shutdown();
         drop(stream);
@@ -1660,6 +2410,11 @@ async fn handle_visitor(
                         let _ = visitor_write.shutdown().await;
                     }
                     Some(StreamEvent::OpenAck(_)) => {}
+                    Some(StreamEvent::Datagram { .. }) => {
+                        close_status = Status::ProtocolError;
+                        reset = true;
+                        break;
+                    }
                     Some(StreamEvent::Closed) | None => {
                         reset = true;
                         break;
@@ -1795,7 +2550,7 @@ mod tests {
     fn receive_window_rejects_overrun_and_restores() {
         let connection = connection(1);
         let (tx, _rx) = mpsc::channel(1);
-        let stream_id = connection.allocate(tx).expect("流");
+        let stream_id = connection.allocate(tx, Proto::Tcp).expect("流");
         assert!(connection.consume_receive(stream_id, 256 * 1024).is_ok());
         assert!(connection.consume_receive(stream_id, 1).is_err());
         let (stream_grant, connection_grant) = connection.restore_receive(stream_id, 256 * 1024);
@@ -1834,7 +2589,7 @@ mod tests {
         session.add_data(second.clone());
 
         let (tx, _rx) = mpsc::channel(1);
-        first.allocate(tx);
+        first.allocate(tx, Proto::Tcp);
         assert_eq!(session.choose_data().expect("选择").id, second.id);
         assert_eq!(session.choose_data().expect("选择").id, second.id);
     }

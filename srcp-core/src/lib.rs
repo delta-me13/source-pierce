@@ -13,7 +13,8 @@
 //! - [`crypto`]：身份签名、token、X25519、HKDF、AEAD 与重密钥；
 //! - [`handshake`]：Hello/HelloAck/Auth/AuthAck 状态机与 HandshakeError；
 //! - [`compression`]：zstd 有界压缩与解压；
-//! - [`flow`]：流级/连接级窗口与流状态。
+//! - [`flow`]：流级/连接级窗口与流状态；
+//! - [`udp`]：`Datagram` 分片与按流重组。
 //!
 //! 设计依据见 `docs/adr/0011`、`0012`、`0013`、`0017` 与 `docs/protocol/wire-v1.md`。
 
@@ -26,6 +27,7 @@ pub mod flow;
 pub mod frame;
 pub mod handshake;
 pub mod session;
+pub mod udp;
 pub mod wire;
 
 pub use error::{Error, Result};

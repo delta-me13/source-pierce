@@ -18,7 +18,7 @@ ADR-0006 把入口 PP 解析写成“反代场景开启”，但没有定义**�
 ### 入口：信任边界（P2）
 
 1. **默认关闭**；开启时必须提供 `trusted_proxies = ["10.0.0.0/8", "192.168.0.0/16", ...]`，列表为空则**启动失败**，不允许“先开着再说”。
-2. **端口策略以独立端口为默认**：新增 `listen_tcp_proxy_protocol`，只对 LB/反代网段开放。同一端口混合模式（先探测首字节是否 `PROXY`）作为可选，且仅对可信源探测；不可信源按直连处理，**不解析**其 PP 头。
+2. **端口策略以独立端口为默认**：服务端 `[[server.tunnel]]` 增加 `proxy_protocol = off|v1|v2` 与可选 `proxy_protocol_port`。配置 `proxy_protocol_port` 时，`remote_port` 保持直连，PP 流量走独立端口；不配置时，`remote_port` 本身只接受 PP。TCP 允许 v1/v2，UDP 只允许 v2。同一端口混合模式（先探测首字节）暂不实现，避免首字节歧义与降级面。
 3. **解析约束**：最多读 536 字节（v2 上限），5 s 超时；v1 必须 ≤107 字节且以 `\r\n` 结束；v2 校验签名、版本/命令合法性与可选 CRC32c；任何解析失败**直接断开**，不回落为裸数据，避免降级歧义。
 4. **源地址优先级**：PP 解析出的 `src_addr` 覆盖 socket peer；审计日志同时记录 socket 源与声称源，二者不一致时打 `warn`。
 5. **入口 PP 统一放在 P2，TCP 与 UDP v2 同阶段**：
@@ -53,6 +53,8 @@ ADR-0006 把入口 PP 解析写成“反代场景开启”，但没有定义**�
 > 2026-11-20 决策：`trusted_proxies` 为入口 PP 的**强制项**，不是可选项；未配置或为空时启动失败。独立端口作为默认部署形态，混合模式仍为可选。
 >
 > 2026-11-21 P1 补充：出口 PP 从“只支持 TCP、只提 v1/v2”收敛为“每隧道 `proxy_protocol = off|v1|v2`；TCP 两者皆可；UDP 只允许 v2，v1 配置直接失败”。`dst_addr` 改为系统默认推导的 best-effort 值，明确不引入 `public_addr`。UDP 入口 v2 仍按 ADR-0010 放在 P2。
+>
+> 2026-11-24 P2 实现修订：入口 PP 的配置位置从 identity 的 `listen_tcp_proxy_protocol` 改为隧道级 `proxy_protocol` + 可选 `proxy_protocol_port`。原因是公网端口由 `[[server.tunnel]]` 绑定，identity 级监听无法映射到具体隧道；隧道级独立端口同样满足“默认独立端口、失败即断开”的信任模型。入口 PP 的源地址用于映射与 `Open.src_addr`；UDP 回包发往 socket peer（反代/LB），而不是声称的源地址。
 
 ## 理由
 
@@ -66,7 +68,7 @@ ADR-0006 把入口 PP 解析写成“反代场景开启”，但没有定义**�
 
 ## 后果
 
-- 入口配置新增 `trusted_proxies`、`listen_tcp_proxy_protocol`，启动时做 CIDR 解析与校验；入口能力在 P2 生效（TCP 与 UDP v2），P1 只交付出口 PP。
+- 入口配置新增 `trusted_proxies`，以及每隧道的 `proxy_protocol` / `proxy_protocol_port`，启动时做 CIDR 解析与校验；入口能力在 P2 生效（TCP v1/v2、UDP v2），P1 只交付出口 PP。
 - 出口配置新增每隧道 `proxy_protocol`，默认 `off`；UDP + `v1` 是配置错误，不是运行时警告。
 - 需要把 `dst_addr` 一路带到客户端与出口注入点；`Open` 帧载荷已包含该字段（ADR-0012）。
 - `dst_addr` 可能是未指定地址或 NAT 后地址，依赖“精确目的地址”的本地服务必须改用具体 `bind`，或等 P2 入口 PP；这是明确的 v1 限制。

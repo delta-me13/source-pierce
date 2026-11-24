@@ -35,6 +35,8 @@
 
 > 2026-11-21 P1 修订（取代本文早前的“UDP 出口不注入 PP”）：UDP 出口允许 `proxy_protocol = "v2"`，每数据报注入 `Protocol::Datagram` header；`v1` + UDP 直接配置失败。UDP 入口 v2 放到 P2，仍强制 `trusted_proxies`。`dst_addr` 改为 socket `local_addr()` 的 best-effort 值，不引入 `public_addr`。
 >
+> 2026-11-24 P2 实现补充：入口 PP 的映射键使用 PP 解析出的真实 `src_addr`，但回包发往 UDP socket 的对端（反代/LB），否则响应会绕过反代。每流队列按“数据报数 + 字节数”双上限，并额外占用该客户端的 `buffer_bytes` 本地准入；额度不足时丢弃整个数据报，不阻塞数据连接。TCP 入口 PP 使用独立端口时，`Open.dst_addr` 优先取 PP header 的 destination；否则取 accepted socket 的 `local_addr()`。
+>
 > 2026-11-20 补充（ADR-0019）：UDP 映射键增加 `client_id` 与 `user`，`Open` 携带 `user`；`user` 与 `client_id`、`name` 一起构成隧道命名空间。
 
 ## 理由

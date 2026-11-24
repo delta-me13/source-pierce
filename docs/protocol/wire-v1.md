@@ -399,13 +399,15 @@ u16 error_code
 
 ## 8. UDP 转发
 
-- 映射键：`(client_id, user, tunnel, visitor_addr)`；映射值：`(data_conn, stream_id)` + 最后活跃时间。
+- 映射键：`(client_id, user, tunnel, visitor_addr)`；映射值：`(data_conn, stream_id)` + 最后活跃时间。入口 PP 开启时 `visitor_addr` 取 PP 解析出的真实源地址。
 - 新映射：服务端分配流并发 `Open{user, tunnel, proto=1}`；客户端建立 connected UDP socket。
-- 超时：`udp_idle_timeout`（60 s）无双向数据报 → `Close{idle_timeout}`，删除映射。
-- 单隧道并发映射上限 `udp_max_flows`（4096）。
+- 超时：`udp_idle_timeout`（60 s）无双向数据报 → `Close{idle_timeout}`，删除映射；客户端同样按该超时关闭本地 socket。
+- 单隧道并发映射上限 `udp_max_flows`（4096），超出丢弃新访客数据报。
+- 队列：每条流按 `udp_queue_depth`（数据报数）与 `udp_queue_bytes`（字节数）双上限排队；同时占用该客户端的 `buffer_bytes` 本地准入。任一上限不足时丢弃整个数据报并计数，不阻塞数据连接。
 - PP 出口：`[[client.tunnel]].proxy_protocol = "v2"` 时，每个数据报写入 PP v2 `Protocol::Datagram` header，header + payload 必须在同一个 datagram 内；`v1` + UDP 是配置错误。IPv4 header 28 B、IPv6 52 B，业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报并计数。本地 UDP 服务必须逐个 datagram 解析。
-- PP 入口：P2 才支持 v2，强制 `trusted_proxies`，按每个 datagram 独立解析，失败丢弃该数据报；KCP/QUIC 不做 PP。默认 `off`；真实 IP 取 UDP 源地址。
-- `dst_addr`：取隧道 socket `local_addr()`；通配时为 `0.0.0.0`/`::`，端口为 `remote_port`。它是 best-effort，不是本地 `target`，也没有 `public_addr` 配置项。
+- PP 入口：`[[server.tunnel]].proxy_protocol = "v2"`，可配 `proxy_protocol_port` 使用独立端口；强制 `trusted_proxies`，按每个 datagram 独立解析，失败丢弃该数据报，不回退裸数据；KCP/QUIC 不做 PP。回包发往 socket 对端（反代/LB），不是声称的源地址。
+- `dst_addr`：取隧道 socket `local_addr()`；入口 PP 解析出 destination 时优先使用它。通配时为 `0.0.0.0`/`::`，端口为 `remote_port`。它是 best-effort，不是本地 `target`，也没有 `public_addr` 配置项。
+- TCP 入口 PP：`[[server.tunnel]].proxy_protocol = "v1"|"v2"`，必须配 `trusted_proxies`；`proxy_protocol_port` 存在时 `remote_port` 保持直连，否则 `remote_port` 只接受 PP。最多读 536 B / 5 s，解析失败直接断开；解析出的源地址写入 `Open.src_addr`，destination 优先写入 `Open.dst_addr`。
 
 ## 9. 错误码
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P1 端到端检查：固定连接池、双向大流量、PROXY v2、控制连接重连。
+# P2 端到端检查：TCP/UDP 转发、出口/入口 PP、UDP 限额、控制连接重连。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,8 +8,19 @@ TMP="$ROOT/target/e2e-tmp-$$"
 CONTROL_PORT="${CONTROL_PORT:-27100}"
 ECHO_TUNNEL_PORT="${ECHO_TUNNEL_PORT:-27101}"
 PROXY_TUNNEL_PORT="${PROXY_TUNNEL_PORT:-27102}"
+UDP_TUNNEL_PORT="${UDP_TUNNEL_PORT:-27103}"
+UDP_PP_TUNNEL_PORT="${UDP_PP_TUNNEL_PORT:-27104}"
+PP_TCP_TUNNEL_PORT="${PP_TCP_TUNNEL_PORT:-27105}"
+PP_TCP_PORT="${PP_TCP_PORT:-27106}"
+PP_UDP_TUNNEL_PORT="${PP_UDP_TUNNEL_PORT:-27107}"
+PP_UDP_PORT="${PP_UDP_PORT:-27108}"
+UDP_LIMITED_TUNNEL_PORT="${UDP_LIMITED_TUNNEL_PORT:-27109}"
+PP_TCP_V1_TUNNEL_PORT="${PP_TCP_V1_TUNNEL_PORT:-27110}"
+PP_TCP_V1_PORT="${PP_TCP_V1_PORT:-27111}"
 ECHO_TARGET_PORT="${ECHO_TARGET_PORT:-27201}"
 PROXY_TARGET_PORT="${PROXY_TARGET_PORT:-27202}"
+UDP_ECHO_TARGET_PORT="${UDP_ECHO_TARGET_PORT:-27203}"
+UDP_PP_TARGET_PORT="${UDP_PP_TARGET_PORT:-27204}"
 
 native_path() {
     case "$(uname -s)" in
@@ -98,6 +109,7 @@ fi
 cat >"$TMP/server.toml" <<EOF
 [server]
 public_listen = "127.0.0.1"
+trusted_proxies = ["127.0.0.1/32"]
 stream_window_bytes = 65536
 connection_window_bytes = 262144
 max_client_buffer_bytes = 1048576
@@ -128,6 +140,56 @@ name = "pp"
 proto = "tcp"
 remote_port = $PROXY_TUNNEL_PORT
 
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "udp"
+proto = "udp"
+remote_port = $UDP_TUNNEL_PORT
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "udp-pp"
+proto = "udp"
+remote_port = $UDP_PP_TUNNEL_PORT
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "pp-in"
+proto = "tcp"
+remote_port = $PP_TCP_TUNNEL_PORT
+proxy_protocol = "v2"
+proxy_protocol_port = $PP_TCP_PORT
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "udp-in"
+proto = "udp"
+remote_port = $PP_UDP_TUNNEL_PORT
+proxy_protocol = "v2"
+proxy_protocol_port = $PP_UDP_PORT
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "udp-limited"
+proto = "udp"
+remote_port = $UDP_LIMITED_TUNNEL_PORT
+udp_max_flows = 1
+udp_idle_timeout = 2
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "pp-in-v1"
+proto = "tcp"
+remote_port = $PP_TCP_V1_TUNNEL_PORT
+proxy_protocol = "v1"
+proxy_protocol_port = $PP_TCP_V1_PORT
+
 [server.pool]
 max_data_connections_per_client = 4
 EOF
@@ -155,31 +217,84 @@ user = "alice"
 name = "pp"
 target = "127.0.0.1:$PROXY_TARGET_PORT"
 proxy_protocol = "v2"
+
+[[client.tunnel]]
+user = "alice"
+name = "udp"
+target = "udp://127.0.0.1:$UDP_ECHO_TARGET_PORT"
+proxy_protocol = "off"
+
+[[client.tunnel]]
+user = "alice"
+name = "udp-pp"
+target = "udp://127.0.0.1:$UDP_PP_TARGET_PORT"
+proxy_protocol = "v2"
+
+[[client.tunnel]]
+user = "alice"
+name = "pp-in"
+target = "127.0.0.1:$ECHO_TARGET_PORT"
+proxy_protocol = "off"
+
+[[client.tunnel]]
+user = "alice"
+name = "udp-in"
+target = "udp://127.0.0.1:$UDP_ECHO_TARGET_PORT"
+proxy_protocol = "off"
+
+[[client.tunnel]]
+user = "alice"
+name = "udp-limited"
+target = "udp://127.0.0.1:$UDP_ECHO_TARGET_PORT"
+proxy_protocol = "off"
+udp_idle_timeout = 2
+
+[[client.tunnel]]
+user = "alice"
+name = "pp-in-v1"
+target = "127.0.0.1:$ECHO_TARGET_PORT"
+proxy_protocol = "off"
 EOF
 
 cd "$ROOT"
 "$PYTHON" tests/e2e_targets.py \
     --echo-port "$ECHO_TARGET_PORT" \
     --proxy-port "$PROXY_TARGET_PORT" \
+    --udp-echo-port "$UDP_ECHO_TARGET_PORT" \
+    --udp-proxy-port "$UDP_PP_TARGET_PORT" \
     >"$TMP/targets.log" 2>&1 &
 TARGET_PID=$!
 wait_port "$ECHO_TARGET_PORT"
 wait_port "$PROXY_TARGET_PORT"
+wait_log "$TMP/targets.log" "udp ready"
 
 "$SERVER_BIN" --config "$TMP_NATIVE/server.toml" >"$TMP/server.log" 2>&1 &
 SERVER_PID=$!
 wait_port "$CONTROL_PORT"
 wait_port "$ECHO_TUNNEL_PORT"
 wait_port "$PROXY_TUNNEL_PORT"
+wait_port "$PP_TCP_TUNNEL_PORT"
+wait_port "$PP_TCP_PORT"
+wait_port "$PP_TCP_V1_TUNNEL_PORT"
+wait_port "$PP_TCP_V1_PORT"
 
 "$CLIENT_BIN" --config "$TMP_NATIVE/client.toml" >"$TMP/client.log" 2>&1 &
 CLIENT_PID=$!
 wait_log "$TMP/client.log" "注册完成"
+wait_log "$TMP/client.log" "数据连接 conn=" 2
 
 echo "== 首次检查：4 MiB echo + PROXY v2 =="
 "$PYTHON" tests/e2e_check.py \
     --echo-port "$ECHO_TUNNEL_PORT" \
-    --proxy-port "$PROXY_TUNNEL_PORT"
+    --proxy-port "$PROXY_TUNNEL_PORT" \
+    --udp-port "$UDP_TUNNEL_PORT" \
+    --udp-proxy-port "$UDP_PP_TUNNEL_PORT" \
+    --pp-tcp-port "$PP_TCP_PORT" \
+    --pp-tcp-direct-port "$PP_TCP_TUNNEL_PORT" \
+    --pp-udp-direct-port "$PP_UDP_TUNNEL_PORT" \
+    --pp-udp-port "$PP_UDP_PORT" \
+    --udp-limited-port "$UDP_LIMITED_TUNNEL_PORT" \
+    --pp-tcp-v1-port "$PP_TCP_V1_PORT"
 
 echo "== 重启服务端，等待客户端指数退避重连并重新注册 =="
 kill "$SERVER_PID"
@@ -191,11 +306,24 @@ SERVER_PID=$!
 wait_port "$CONTROL_PORT"
 wait_port "$ECHO_TUNNEL_PORT"
 wait_port "$PROXY_TUNNEL_PORT"
+wait_port "$PP_TCP_TUNNEL_PORT"
+wait_port "$PP_TCP_PORT"
+wait_port "$PP_TCP_V1_TUNNEL_PORT"
+wait_port "$PP_TCP_V1_PORT"
 wait_log "$TMP/client.log" "注册完成" 2
+wait_log "$TMP/client.log" "数据连接 conn=" 4
 
 echo "== 重连后检查 =="
 "$PYTHON" tests/e2e_check.py \
     --echo-port "$ECHO_TUNNEL_PORT" \
-    --proxy-port "$PROXY_TUNNEL_PORT"
+    --proxy-port "$PROXY_TUNNEL_PORT" \
+    --udp-port "$UDP_TUNNEL_PORT" \
+    --udp-proxy-port "$UDP_PP_TUNNEL_PORT" \
+    --pp-tcp-port "$PP_TCP_PORT" \
+    --pp-tcp-direct-port "$PP_TCP_TUNNEL_PORT" \
+    --pp-udp-direct-port "$PP_UDP_TUNNEL_PORT" \
+    --pp-udp-port "$PP_UDP_PORT" \
+    --udp-limited-port "$UDP_LIMITED_TUNNEL_PORT" \
+    --pp-tcp-v1-port "$PP_TCP_V1_PORT"
 
 echo "E2E ok"

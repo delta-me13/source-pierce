@@ -6,6 +6,7 @@
 
 mod config;
 mod keygen;
+mod trust;
 
 #[cfg(feature = "tokio-backend")]
 mod runtime;

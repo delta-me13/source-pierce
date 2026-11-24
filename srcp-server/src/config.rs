@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -16,6 +17,9 @@ use srcp_core::crypto::{IdentityKey, MAX_MAX_FRAME, PublicKey, TokenSecret, hex_
 use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW};
 use srcp_core::session::validate_identifier;
 use srcp_core::wire::Proto;
+use srcp_proxy::ProxyProtocol;
+
+use crate::trust::TrustedProxies;
 
 #[derive(Debug, Deserialize)]
 struct RawConfig {
@@ -32,6 +36,8 @@ struct RawServer {
     token: Vec<RawToken>,
     #[serde(default)]
     tunnel: Vec<RawTunnel>,
+    #[serde(default)]
+    trusted_proxies: Vec<String>,
     #[serde(default)]
     pool: RawPool,
     #[serde(default = "default_stream_window")]
@@ -115,10 +121,80 @@ struct RawTunnel {
     remote_port: u16,
     #[serde(default)]
     bind: Option<String>,
+    #[serde(default = "default_proxy_protocol")]
+    proxy_protocol: String,
+    #[serde(default)]
+    proxy_protocol_port: Option<u16>,
+    #[serde(default = "default_udp_idle_secs")]
+    udp_idle_timeout: u64,
+    #[serde(default = "default_udp_max_flows")]
+    udp_max_flows: usize,
+    #[serde(default = "default_udp_max_datagram")]
+    udp_max_datagram: usize,
+    #[serde(default = "default_udp_queue_depth")]
+    udp_queue_depth: usize,
+    #[serde(default = "default_udp_queue_bytes")]
+    udp_queue_bytes: u64,
+    #[serde(default)]
+    udp_rate_limit_pps: u32,
 }
 
 fn default_user() -> String {
     "default".to_owned()
+}
+
+fn default_proxy_protocol() -> String {
+    "off".to_owned()
+}
+
+fn default_udp_idle_secs() -> u64 {
+    60
+}
+
+fn default_udp_max_flows() -> usize {
+    4096
+}
+
+fn default_udp_max_datagram() -> usize {
+    srcp_core::udp::MAX_DATAGRAM
+}
+
+fn default_udp_queue_depth() -> usize {
+    256
+}
+
+fn default_udp_queue_bytes() -> u64 {
+    1024 * 1024
+}
+
+/// UDP 隧道的队列、映射与超时参数。
+#[derive(Debug, Clone, Copy)]
+pub struct UdpConfig {
+    /// 无双向数据报后的空闲关闭时间。
+    pub idle_timeout: Duration,
+    /// 每隧道最大并发访客映射。
+    pub max_flows: usize,
+    /// 单个业务数据报上限（不含 PP header）。
+    pub max_datagram: usize,
+    /// 每条流最多排队的数据报数量。
+    pub queue_depth: usize,
+    /// 每条流最多排队的字节数。
+    pub queue_bytes: u64,
+    /// 每条流的入站包速率上限；0 表示不限制。
+    pub rate_limit_pps: u32,
+}
+
+impl Default for UdpConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(default_udp_idle_secs()),
+            max_flows: default_udp_max_flows(),
+            max_datagram: default_udp_max_datagram(),
+            queue_depth: default_udp_queue_depth(),
+            queue_bytes: default_udp_queue_bytes(),
+            rate_limit_pps: 0,
+        }
+    }
 }
 
 /// 已加载的身份。
@@ -180,12 +256,18 @@ pub struct Tunnel {
     pub user: String,
     /// 隧道名。
     pub name: String,
-    /// 协议；P0 只允许 TCP。
+    /// 协议：TCP 或 UDP。
     pub proto: Proto,
     /// 服务端权威端口。
     pub remote_port: u16,
     /// 公网绑定地址。
     pub bind: IpAddr,
+    /// 入口 PROXY protocol；TCP 在监听端口解析，UDP 按每个数据报解析。
+    pub proxy_protocol: ProxyProtocol,
+    /// 独立的入口 PP 端口；为空时 `remote_port` 本身要求 PP。
+    pub proxy_protocol_port: Option<u16>,
+    /// UDP 参数；TCP 隧道忽略。
+    pub udp: UdpConfig,
 }
 
 /// 加载后的服务端配置。
@@ -206,6 +288,8 @@ pub struct Config {
     pub connection_window: u32,
     /// 每客户端本地准入上限。
     pub max_client_buffer_bytes: u32,
+    /// 入口 PP 可信源网段。
+    pub trusted_proxies: TrustedProxies,
 }
 
 impl std::fmt::Debug for Config {
@@ -245,6 +329,8 @@ impl Config {
             .public_listen
             .parse()
             .with_context(|| format!("server.public_listen 不是 IP：{}", raw.public_listen))?;
+        let trusted_proxies = TrustedProxies::parse(&raw.trusted_proxies)
+            .context("server.trusted_proxies 含非法 CIDR")?;
 
         FlowLimits::new(
             MAX_MAX_FRAME,
@@ -349,16 +435,18 @@ impl Config {
         let mut tunnels = Vec::with_capacity(raw.tunnel.len());
         let mut tunnel_keys = HashSet::new();
         let mut ports = HashSet::new();
+        let mut ingress_proxy_enabled = false;
 
         for tunnel in raw.tunnel {
-            if tunnel.proto != "tcp" {
-                bail!(
-                    "隧道 {}/{} 的 proto={}；P0 只实现 TCP",
+            let proto = match tunnel.proto.as_str() {
+                "tcp" => Proto::Tcp,
+                "udp" => Proto::Udp,
+                other => bail!(
+                    "隧道 {}/{} 的 proto={other}；只支持 tcp / udp",
                     tunnel.user,
-                    tunnel.name,
-                    tunnel.proto
-                );
-            }
+                    tunnel.name
+                ),
+            };
             validate_identifier(&tunnel.user)
                 .with_context(|| format!("server.tunnel.user 非法：{}", tunnel.user))?;
             validate_identifier(&tunnel.name)
@@ -383,8 +471,12 @@ impl Config {
                     tunnel.name
                 );
             }
-            if !ports.insert(tunnel.remote_port) {
-                bail!("remote_port {} 被多个隧道占用", tunnel.remote_port);
+            if !ports.insert((proto, tunnel.remote_port)) {
+                bail!(
+                    "{} remote_port {} 被多个隧道占用",
+                    tunnel.proto,
+                    tunnel.remote_port
+                );
             }
             let users = allowed_users.get(&tunnel.client_id).with_context(|| {
                 format!("隧道引用了没有 token 的 client_id：{}", tunnel.client_id)
@@ -402,14 +494,69 @@ impl Config {
                     .with_context(|| format!("隧道 bind 不是 IP：{address}"))?,
                 None => public_listen,
             };
+            let proxy_protocol = match tunnel.proxy_protocol.as_str() {
+                "off" => ProxyProtocol::Off,
+                "v1" if proto == Proto::Tcp => ProxyProtocol::V1,
+                "v1" => bail!(
+                    "隧道 {}/{} 是 UDP，入口 proxy_protocol 只允许 v2",
+                    tunnel.user,
+                    tunnel.name
+                ),
+                "v2" => ProxyProtocol::V2,
+                other => bail!(
+                    "隧道 {}/{} 的 proxy_protocol={other} 非法（off / v1 / v2）",
+                    tunnel.user,
+                    tunnel.name
+                ),
+            };
+            if proxy_protocol == ProxyProtocol::Off && tunnel.proxy_protocol_port.is_some() {
+                bail!(
+                    "隧道 {}/{} 配置了 proxy_protocol_port 但 proxy_protocol=off",
+                    tunnel.user,
+                    tunnel.name
+                );
+            }
+            if proxy_protocol != ProxyProtocol::Off {
+                ingress_proxy_enabled = true;
+                if let Some(port) = tunnel.proxy_protocol_port {
+                    if port == 0 {
+                        bail!(
+                            "隧道 {}/{} 的 proxy_protocol_port 不能为 0",
+                            tunnel.user,
+                            tunnel.name
+                        );
+                    }
+                    if !ports.insert((proto, port)) {
+                        bail!("{} proxy_protocol_port {port} 被多个隧道占用", tunnel.proto);
+                    }
+                }
+            }
+            let udp = UdpConfig {
+                idle_timeout: Duration::from_secs(tunnel.udp_idle_timeout),
+                max_flows: tunnel.udp_max_flows,
+                max_datagram: tunnel.udp_max_datagram,
+                queue_depth: tunnel.udp_queue_depth,
+                queue_bytes: tunnel.udp_queue_bytes,
+                rate_limit_pps: tunnel.udp_rate_limit_pps,
+            };
+            if proto == Proto::Udp {
+                validate_udp_config(&tunnel.user, &tunnel.name, &udp)?;
+            }
             tunnels.push(Tunnel {
                 client_id: tunnel.client_id,
                 user: tunnel.user,
                 name: tunnel.name,
-                proto: Proto::Tcp,
+                proto,
                 remote_port: tunnel.remote_port,
                 bind,
+                proxy_protocol,
+                proxy_protocol_port: tunnel.proxy_protocol_port,
+                udp,
             });
+        }
+
+        if ingress_proxy_enabled && trusted_proxies.is_empty() {
+            bail!("启用入口 PROXY protocol 时必须配置非空 server.trusted_proxies");
         }
 
         if !(1..=64).contains(&raw.pool.max_data_connections_per_client) {
@@ -425,6 +572,7 @@ impl Config {
             stream_window: raw.stream_window_bytes,
             connection_window: raw.connection_window_bytes,
             max_client_buffer_bytes: raw.max_client_buffer_bytes,
+            trusted_proxies,
         })
     }
 
@@ -446,6 +594,28 @@ impl Config {
             tunnel.client_id == client_id && tunnel.user == user && tunnel.name == name
         })
     }
+}
+
+fn validate_udp_config(user: &str, name: &str, udp: &UdpConfig) -> Result<()> {
+    if !(1..=3600).contains(&udp.idle_timeout.as_secs()) {
+        bail!("隧道 {user}/{name} 的 udp_idle_timeout 必须在 1..=3600 秒");
+    }
+    if !(1..=65_535).contains(&udp.max_flows) {
+        bail!("隧道 {user}/{name} 的 udp_max_flows 必须在 1..=65535");
+    }
+    if !(1..=srcp_core::udp::MAX_DATAGRAM).contains(&udp.max_datagram) {
+        bail!("隧道 {user}/{name} 的 udp_max_datagram 必须在 1..=65507");
+    }
+    if !(1..=65_535).contains(&udp.queue_depth) {
+        bail!("隧道 {user}/{name} 的 udp_queue_depth 必须在 1..=65535");
+    }
+    if udp.queue_bytes < udp.max_datagram as u64 || udp.queue_bytes > 1024 * 1024 * 1024 {
+        bail!("隧道 {user}/{name} 的 udp_queue_bytes 必须在 udp_max_datagram..=1 GiB");
+    }
+    if udp.rate_limit_pps > 1_000_000 {
+        bail!("隧道 {user}/{name} 的 udp_rate_limit_pps 不能超过 1000000");
+    }
+    Ok(())
 }
 
 fn resolve(base: &Path, path: &Path) -> PathBuf {
