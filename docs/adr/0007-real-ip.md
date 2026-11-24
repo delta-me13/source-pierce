@@ -20,7 +20,7 @@
    - TCP 取 accepted `stream.local_addr()`，取不到时用监听地址兜底；
    - UDP 取隧道 socket 的 `local_addr()`，端口为 `remote_port`；
    - 通配绑定时 IP 可以是 `0.0.0.0`/`::`，DNAT/反代后是 NAT 后的地址；
-   - **不引入 `public_addr` 配置**，也不使用 `IP_PKTINFO`/`SO_ORIGINAL_DST` 等平台相关手段。需要具体 UDP 目的 IP 时用已有的 `bind`；多 VIP/NAT 的原始目的地址交给 P2 入口 PP。
+   - **不引入 `public_addr` 配置**，也不使用 `IP_PKTINFO`/`SO_ORIGINAL_DST` 等平台相关手段。需要具体 UDP 目的 IP 时用已有的 `bind`；多 VIP/NAT 的原始目的地址交给入口 PP（P2）。
 4. **内网客户端注入**：按 `[[client.tunnel]].proxy_protocol`（`off`/`v1`/`v2`，默认 `off`）决定是否注入：
    - TCP：连接本地服务成功后、首条业务数据前写入一次 PP header，source = `src_addr`，destination = `dst_addr`；
    - UDP：只允许 `v2`，每个数据报写入 `Protocol::Datagram` header，header + payload 在同一个 datagram 内；`v1` + UDP 在配置阶段失败。
@@ -37,8 +37,8 @@
 
 - 整条链路中，只有“获取 IP”这一步与传输协议/运行时相关，其余步骤均为运行时无关的字节级协议逻辑。
 - 出口 PROXY header 注入是 `srcp-client` 的每隧道可配置项，默认关闭；TCP 支持 v1/v2，UDP 只支持 v2。
-- `dst_addr` 可能是未指定地址、内网地址或 NAT 后地址；依赖精确目的地址的本地服务需要具体 `bind`，或等 P2 入口 PP。审计以 `src_addr + tunnel + remote_port` 为准，不依赖 `dst_addr`。
-- 开启 UDP v2 PP 后，每个数据报多 28/52 字节，`udp_max_datagram` 的有效值要扣减 header；超长报被丢弃并计数。
+- `dst_addr` 可能是未指定地址、内网地址或 NAT 后地址；依赖精确目的地址的本地服务需要具体 `bind`，或使用入口 PP。审计以 `src_addr + tunnel + remote_port` 为准，不依赖 `dst_addr`。
+- 开启 UDP v2 PP 后，每个数据报多 28/52 字节，`udp_max_datagram` 的有效值要扣减 header；超长报被丢弃。
 
 > 补充 1（ADR-0015）：`Open` 还需携带 `dst_addr`。出口 PROXY 头的 destination 若填本地 `target`，本地服务看到的目的是 `127.0.0.1:3306` 而非公网入口，会破坏依赖目的地址的审计与虚拟主机逻辑。
 >

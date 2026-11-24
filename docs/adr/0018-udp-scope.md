@@ -1,6 +1,6 @@
 # ADR-0018：UDP 转发（v1 必选）
 
-- 状态：已接受（2026-11-20 决策：`udp://` 目标为基本功能；2026-11-21 补充 UDP v2 出口 PP 与 `dst_addr` 默认语义）
+- 状态：已接受（2026-11-20 决策：`udp://` 目标为基本功能；2026-11-21 补充 UDP v2 出口 PP 与 `dst_addr` 默认语义；2026-11-24 按 P2 实现同步队列方向、计数与内存边界）
 - 日期：2026-11-19（2026-11-20 由“v1 不支持”改为“v1 必选”）
 - 关联：ADR-0005、ADR-0006、ADR-0012、ADR-0013、ADR-0014
 
@@ -18,24 +18,31 @@
 ## 决策
 
 1. **配置**：`target = "udp://host:port"`；服务端隧道声明 `proto = "udp"` 与 `remote_port`，服务端为该隧道绑定一个公网 UDP socket。TCP 与 UDP 隧道各自独立端口。
-2. **映射粒度**：服务端按 `(client_id, user, tunnel, visitor_addr)` 建立映射，一个访客源地址:端口对应一条隧道流。映射记录 `(data_conn, stream_id)`、最后活跃时间、字节/包计数。
+2. **映射粒度**：服务端按 `(client_id, user, tunnel, visitor_addr)` 建立映射，一个访客源地址:端口对应一条隧道流；映射值持有流任务、回包地址、原始目的地址与最后活跃时间，`(data_conn, stream_id)` 由流任务持有。**没有按流维护字节/包计数**，丢弃计数只有隧道级内部原子量且未输出（见“实现同步”）。
 3. **建流**：收到新访客数据报时，服务端分配流并发送 `Open{proto=udp, user, tunnel, src_addr, dst_addr}`；客户端据此创建**连接到 target 的 UDP socket**（`connect` 后 `send/recv`），保证响应能按流回传。`dst_addr` 取隧道 UDP socket 的 `local_addr()`；通配绑定时 IP 为 `0.0.0.0`/`::`，端口为 `remote_port`。它是 best-effort，不是本地 `target`，也没有 `public_addr` 配置项（ADR-0015）。
-4. **数据帧**：一个 UDP 数据报用一个或多个 `Datagram` 帧承载，`flags` 的 `FIRST/LAST` 标记分片边界；同一数据报的分片不得与其他数据报交错。单报上限 65507 字节，超过 `udp_max_datagram` 直接丢弃并计数。接收方遇到新的 `FIRST` 时，若上一个数据报未收齐，丢弃残片并计数。
+4. **数据帧**：一个 UDP 数据报用一个或多个 `Datagram` 帧承载，`flags` 的 `FIRST/LAST` 标记分片边界；同一数据报的分片不得与其他数据报交错。单报上限 65507 字节，超过 `udp_max_datagram` 直接丢弃。接收方遇到新的 `FIRST` 时，若上一个数据报未收齐，丢弃残片；丢弃原因当前不对外暴露。
 5. **可靠性语义**：隧道本身可靠有序，因此**未触发第 6 条丢弃时**，UDP 数据报按序送达；触发丢弃时表现为丢包，但顺序不会反转。代价是重传带来的时延与队头阻塞。实时性要求高的场景应选择 KCP/QUIC 作为隧道传输，而不是期望应用层模拟 UDP 的乱序/丢包。
-6. **背压与丢弃**：每条流有独立队列（默认 256 个数据报 / 1 MiB），队列按**数据报**而不是按帧计数；当队列满时，丢弃整个数据报（含其未发送的分片）并计数，**不阻塞连接**。**UDP 帧不消耗 ADR-0013 的连接窗口信用**，内存只受“每流队列上限”和“每客户端总缓冲上限”约束，避免丢弃后信用无法归还而卡死连接。UDP 帧不做应用层重传。
+6. **背压与丢弃按方向区分**：
+   - **服务端访客→隧道**：每条流独立队列，`udp_queue_depth`（默认 256 个数据报）与 `udp_queue_bytes`（默认 1 MiB）双上限，并额外占用该客户端的 `buffer_bytes` 本地准入；队列满时丢弃整个数据报（含其未发送分片），不阻塞监听循环。
+   - **服务端隧道→访客**：流事件通道深度为 `udp_queue_depth`，并受 `buffer_bytes` 准入；**没有每流字节上限**，通道满时丢弃该数据报。
+   - **客户端目标→隧道**：不设应用层队列；`udp_relay` 直接等待数据连接写队列（容量 256 帧）。写队列满时反压 UDP 读取，内核缓冲溢出表现为丢包。
+   - **客户端隧道→目标**：流事件通道固定 64 个事件，并受 `buffer_bytes` 准入；**没有每流字节上限**，通道满时丢弃该数据报。
+   - UDP 帧**不消耗** ADR-0013 的连接窗口信用；不做应用层重传。内存受上述每流队列、`buffer_bytes` 准入与单报 65507 B 约束；**没有跨流的分片重组总量上限**，`udp_max_flows` 是流数量的唯一硬限制。
 7. **生命周期**：流在 `udp_idle_timeout`（默认 60 s）内无双向数据报则关闭，发送 `Close{idle_timeout}` 并删除映射；客户端 UDP socket 收到 ICMP 不可达等错误时，发送 `Close{target_unreachable}`。
 8. **流类型约束**：UDP 流上只允许 `Datagram` 帧，收到 `Data` 即协议错误；TCP 流上收到 `Datagram` 同样协议错误。`OpenAck` 对 UDP 表示本地 socket 已建立，不表示“已连接”。
 9. **PROXY protocol**：
-   - **出口（P1）**：UDP 隧道可用 `proxy_protocol = "v2"`，默认 `off`；`v1` 与 UDP 组合在配置加载时**告警并失败**，不做运行时降级。每个数据报都必须带 v2 header，且 header + payload 在同一个 datagram 内；`Protocol::Datagram`，IPv4 header 28 B、IPv6 52 B。业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报并计数。本地 UDP 服务必须按“每个 datagram 先解析 PP”工作。
+   - **出口（P1）**：UDP 隧道可用 `proxy_protocol = "v2"`，默认 `off`；`v1` 与 UDP 组合在配置加载时**告警并失败**，不做运行时降级。每个数据报都必须带 v2 header，且 header + payload 在同一个 datagram 内；`Protocol::Datagram`，IPv4 header 28 B、IPv6 52 B。业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报。本地 UDP 服务必须按“每个 datagram 先解析 PP”工作。
    - **入口（P2）**：只支持 v2，且必须配置 `trusted_proxies`；按每个 datagram 独立解析，失败丢弃该数据报（UDP 无连接可断），不回退为裸数据。KCP/QUIC 入口不做 PP。
    - 默认关闭；真实 IP 取 UDP 源地址。若前面有 NAT/LB 且不支持 PP，真实 IP 无法还原，需在文档中说明。
    - 具体配置与地址族规则见 ADR-0015。
-10. **容量与防护**：每隧道最大并发流 `udp_max_flows`（默认 4096），超出丢弃新访客数据报；每流包速率上限可配，防止单流打满。`udp_max_datagram` 表示**业务 payload** 上限（默认 65507）；开启 v2 出口 PP 时实际业务上限还要减去 header 长度，二者取小。
-11. **配置项**：`udp_idle_timeout`、`udp_max_flows`、`udp_max_datagram`、`udp_queue_depth`、`udp_queue_bytes`、`udp_rate_limit_pps`。
+10. **容量与防护**：每隧道最大并发流 `udp_max_flows`（默认 4096），超出丢弃新访客数据报；**服务端访客→隧道方向**的每流包速率上限可配（`udp_rate_limit_pps`），反向与客户端方向不限速。`udp_max_datagram` 表示**业务 payload** 上限（默认 65507）；开启 v2 出口 PP 时实际业务上限还要减去 header 长度，二者取小。
+11. **配置项**：服务端 `udp_idle_timeout`、`udp_max_flows`、`udp_max_datagram`、`udp_queue_depth`、`udp_queue_bytes`、`udp_rate_limit_pps`；客户端仅有 `udp_idle_timeout` 与 `udp_max_datagram`。客户端不暴露队列参数，目标→隧道方向由数据连接写队列背压。
 
 > 2026-11-21 P1 修订（取代本文早前的“UDP 出口不注入 PP”）：UDP 出口允许 `proxy_protocol = "v2"`，每数据报注入 `Protocol::Datagram` header；`v1` + UDP 直接配置失败。UDP 入口 v2 放到 P2，仍强制 `trusted_proxies`。`dst_addr` 改为 socket `local_addr()` 的 best-effort 值，不引入 `public_addr`。
 >
-> 2026-11-24 P2 实现补充：入口 PP 的映射键使用 PP 解析出的真实 `src_addr`，但回包发往 UDP socket 的对端（反代/LB），否则响应会绕过反代。每流队列按“数据报数 + 字节数”双上限，并额外占用该客户端的 `buffer_bytes` 本地准入；额度不足时丢弃整个数据报，不阻塞数据连接。TCP 入口 PP 使用独立端口时，`Open.dst_addr` 优先取 PP header 的 destination；否则取 accepted socket 的 `local_addr()`。
+> 2026-11-24 P2 实现补充：入口 PP 的映射键使用 PP 解析出的真实 `src_addr`，但回包发往 UDP socket 的对端（反代/LB），否则响应会绕过反代。服务端**访客→隧道方向**的每流队列按“数据报数 + 字节数”双上限，并额外占用该客户端的 `buffer_bytes` 本地准入；额度不足时丢弃整个数据报，不阻塞数据连接。TCP 入口 PP 使用独立端口时，`Open.dst_addr` 优先取 PP header 的 destination；否则取 accepted socket 的 `local_addr()`。
+>
+> 2026-11-24 实现同步（与上文规范条文的差异）：服务端反向（隧道→访客）与客户端隧道→目标方向只有固定深度的流事件通道 + `buffer_bytes` 准入，没有每流字节上限；客户端目标→隧道方向没有应用层队列，直接由数据连接写队列反压。每流字节/包计数未实现；`UdpTunnel.dropped` 只在服务端内部累加，未输出为日志或指标。分片重组只限制单流单报 65507 B，没有跨流总量上限。
 >
 > 2026-11-20 补充（ADR-0019）：UDP 映射键增加 `client_id` 与 `user`，`Open` 携带 `user`；`user` 与 `client_id`、`name` 一起构成隧道命名空间。
 
@@ -49,10 +56,13 @@
 ## 后果
 
 - 服务端需要 UDP socket 表、映射表与定时器；客户端需要为每条流维护 socket 与接收任务。
-- DNS 客户端如果每次查询换源端口，会产生大量短命流；用 `udp_max_flows` 与 60 s 超时兜底，并监控流创建速率。
+- DNS 客户端如果每次查询换源端口，会产生大量短命流；用 `udp_max_flows` 与 60 s 超时兜底。当前没有内建指标，流创建速率只能从外部日志/系统调用侧观察。
 - 分片与重组增加 codec 状态；必须测试“超大报”“分片丢失（连接断开）”“分片交错（应拒绝）”。
+- 每流字节/包计数未实现，只有服务端内部且未输出的隧道级 `dropped`；排障时无法按流区分“队列满/超长/超时/无会话”。需要指标面时应在后续版本补 counters，而不是依赖日志推测。
+- 分片重组按单流单报 65507 B 限制，没有跨流总量上限；`udp_max_flows`（默认 4096）是流数量的硬限制，极端情况下大量半收报仍会放大内存占用。
+- 客户端目标→隧道方向没有应用层丢包队列，突发流量会反压 UDP 读取并最终表现为内核丢包；这与服务端访客方向的“整报丢弃”语义不同。
 - 出口 PP v2 已可用，但要求本地 UDP 服务按每个 datagram 解析；不支持 PP 的服务必须保持 `off`。header 会占用 28/52 字节，超大 UDP 报在 PP 模式下更容易被丢弃。
-- `dst_addr` 在通配绑定下是 `0.0.0.0`/`::`，在 NAT 后是内网地址；依赖精确目的 IP 的 UDP 服务需要具体 `bind`，或等 P2 入口 PP。审计不依赖 `dst_addr`。
+- `dst_addr` 在通配绑定下是 `0.0.0.0`/`::`，在 NAT 后是内网地址；依赖精确目的 IP 的 UDP 服务需要具体 `bind`，或使用 P2 已提供的入口 PP。审计不依赖 `dst_addr`。
 - 隧道传输的可靠性会把 UDP 的丢包变成时延；高实时场景需要 KCP/QUIC 传输，且应调小 `max_frame` 以降低单帧重传代价。
 - 客户端使用 `connect` 的 UDP socket，只接受来自 target 地址的响应；若本地服务从不同源端口回复，会被内核丢弃。v1 不支持这种形态，需要时改为非 connected socket 并按源地址校验（留 v2）。
 

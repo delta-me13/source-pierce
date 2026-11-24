@@ -350,10 +350,10 @@ u8 status   # 0 ok；其余见错误码
 
 原始 UDP 数据报分片。`flags.bit3/bit4` 标记首/末片。
 
-- 单报总长 ≤65507；超过 `udp_max_datagram` 丢弃并计数。
+- 单报总长 ≤65507；超过 `udp_max_datagram` 丢弃。
 - 同一数据报的分片不得与其他数据报交错。
 - 仅允许出现在 `proto=udp` 的流上；`Data` 与 `Datagram` 不得混用。
-- 接收方在新 `FIRST` 到达时若存在未完成数据报，丢弃残片并计数。
+- 接收方在新 `FIRST` 到达时若存在未完成数据报，丢弃残片。
 
 ### 5.5 WindowUpdate（0x08）
 
@@ -380,7 +380,7 @@ u16 error_code
 
 - 三层容量：流窗口默认 256 KiB（64 KiB–4 MiB）、连接窗口默认 8 MiB（256 KiB–64 MiB）、每客户端本地准入默认 32 MiB（1 MiB–1 GiB）。三者由 `Hello/HelloAck` 协商，生效值逐项取 `min`，并满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer_bytes`；违反即握手失败。
 - 窗口是**双向独立**的：每个方向各自维护流窗口和连接窗口；`Data` 同时消耗两级信用，`Datagram` 两者都不消耗。接收方写出/释放字节后分别回填流级与连接级 `WindowUpdate`。
-- `buffer_bytes` 是两端各自的**本地准入上限，不是线上窗口**：服务端跨所有数据连接统计访客侧排队字节，客户端统计目标侧排队字节；TCP 达到上限时停止读取对应源，UDP 队列满时丢弃整个数据报，不阻塞连接。
+- `buffer_bytes` 是两端各自的**本地准入上限，不是线上窗口**：服务端跨所有数据连接统计访客侧排队字节，客户端统计目标侧排队字节；TCP 达到上限时停止读取对应源，UDP 准入不足时丢弃整个数据报，不阻塞连接。
 - 初始 `connection_window` 不得超过 `buffer_bytes`；运行中连接窗口可增长到 64 MiB，但本地排队字节始终以 `buffer_bytes` 为硬上限，表现为 TCP 背压而不是内存放大。
 - 状态：`Opening → Open → HalfClosedLocal/Remote → Closed`；非法迁移即协议错误。
 - 空闲：TCP 流 300 s；UDP 流 60 s；连接 `Ping` TCP 30 s、UDP 15 s，3 次无 `Pong` 断开。
@@ -403,8 +403,8 @@ u16 error_code
 - 新映射：服务端分配流并发 `Open{user, tunnel, proto=1}`；客户端建立 connected UDP socket。
 - 超时：`udp_idle_timeout`（60 s）无双向数据报 → `Close{idle_timeout}`，删除映射；客户端同样按该超时关闭本地 socket。
 - 单隧道并发映射上限 `udp_max_flows`（4096），超出丢弃新访客数据报。
-- 队列：每条流按 `udp_queue_depth`（数据报数）与 `udp_queue_bytes`（字节数）双上限排队；同时占用该客户端的 `buffer_bytes` 本地准入。任一上限不足时丢弃整个数据报并计数，不阻塞数据连接。
-- PP 出口：`[[client.tunnel]].proxy_protocol = "v2"` 时，每个数据报写入 PP v2 `Protocol::Datagram` header，header + payload 必须在同一个 datagram 内；`v1` + UDP 是配置错误。IPv4 header 28 B、IPv6 52 B，业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报并计数。本地 UDP 服务必须逐个 datagram 解析。
+- 队列：**服务端访客→隧道方向**每条流按 `udp_queue_depth`（数据报数）与 `udp_queue_bytes`（字节数）双上限排队，同时占用该客户端的 `buffer_bytes` 本地准入；任一上限不足时丢弃整个数据报，不阻塞数据连接。服务端反向与客户端隧道→目标方向只有固定深度的流事件通道 + `buffer_bytes` 准入，没有每流字节上限；客户端目标→隧道方向不设应用层队列，由数据连接写队列反压。当前不统计每流字节/包/丢弃数。
+- PP 出口：`[[client.tunnel]].proxy_protocol = "v2"` 时，每个数据报写入 PP v2 `Protocol::Datagram` header，header + payload 必须在同一个 datagram 内；`v1` + UDP 是配置错误。IPv4 header 28 B、IPv6 52 B，业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报。本地 UDP 服务必须逐个 datagram 解析。
 - PP 入口：`[[server.tunnel]].proxy_protocol = "v2"`，可配 `proxy_protocol_port` 使用独立端口；强制 `trusted_proxies`，按每个 datagram 独立解析，失败丢弃该数据报，不回退裸数据；KCP/QUIC 不做 PP。回包发往 socket 对端（反代/LB），不是声称的源地址。
 - `dst_addr`：取隧道 socket `local_addr()`；入口 PP 解析出 destination 时优先使用它。通配时为 `0.0.0.0`/`::`，端口为 `remote_port`。它是 best-effort，不是本地 `target`，也没有 `public_addr` 配置项。
 - TCP 入口 PP：`[[server.tunnel]].proxy_protocol = "v1"|"v2"`，必须配 `trusted_proxies`；`proxy_protocol_port` 存在时 `remote_port` 保持直连，否则 `remote_port` 只接受 PP。最多读 536 B / 5 s，解析失败直接断开；解析出的源地址写入 `Open.src_addr`，destination 优先写入 `Open.dst_addr`。
