@@ -1890,7 +1890,7 @@ async fn udp_flow_inner(
     let Some(connection) = session.choose_data() else {
         anyhow::bail!("没有可用的数据连接");
     };
-    let (tx, mut stream_rx) = mpsc::channel(64);
+    let (tx, mut stream_rx) = mpsc::channel(tunnel.tunnel.udp.queue_depth);
     let Some(stream_id) = connection.allocate(tx, Proto::Udp) else {
         connection.shutdown();
         anyhow::bail!("stream_id 耗尽");
