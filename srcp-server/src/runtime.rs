@@ -21,7 +21,7 @@ use srcp_core::session::{
     Attach, MAX_TUNNELS, Open, Ping, Register, RegisterAck, RegisterAckEntry, SessionCipher,
     SessionOpen, SessionSeal,
 };
-use srcp_core::udp::{DatagramReassembler, fragments};
+use srcp_core::udp::{DatagramReassembler, MAX_REASSEMBLY_BYTES, ReassemblyBudget, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{FramedRead, FramedStream, FramedWrite};
@@ -38,6 +38,8 @@ const CONTROL_PING: Duration = Duration::from_secs(30);
 const CONTROL_IDLE: Duration = Duration::from_secs(90);
 const STREAM_IDLE: Duration = Duration::from_secs(300);
 const REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
+/// UDP 隧道统计日志的周期；没有变化时不输出。
+const UDP_STATS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 const MAX_FRAME: u32 = 64 * 1024;
 /// 全局同时进行握手的连接上限，防止半开连接耗尽资源。
@@ -253,6 +255,7 @@ impl App {
             max_data_connections: self.config.max_data_connections_per_client,
             admission: Arc::new(Admission::new(buffer_bytes)),
             admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(ReassemblyBudget::new(MAX_REASSEMBLY_BYTES)),
         });
         self.sessions
             .lock()
@@ -433,6 +436,8 @@ struct Session {
     /// 跨该客户端所有数据连接的本地准入配额（`buffer_bytes`）。
     admission: Arc<Admission>,
     admission_notify: Arc<Notify>,
+    /// 跨该客户端所有 UDP 流的未完成分片内存预算。
+    reassembly_budget: Arc<ReassemblyBudget>,
 }
 
 impl Session {
@@ -530,6 +535,10 @@ struct DataConnection {
     /// 该客户端所有数据连接共享的本地准入配额。
     admission: Arc<Admission>,
     admission_notify: Arc<Notify>,
+    /// 该客户端所有 UDP 流共享的分片重组预算。
+    reassembly_budget: Arc<ReassemblyBudget>,
+    /// 因重组预算不足而丢弃的数据报数量。
+    reassembly_dropped: AtomicU64,
 }
 
 struct StreamSlot {
@@ -671,11 +680,43 @@ impl DataConnection {
         };
         let first = flags & srcp_core::frame::flags::DATAGRAM_FIRST != 0;
         let last = flags & srcp_core::frame::flags::DATAGRAM_LAST != 0;
-        reassembly.push(first, last, payload)
+
+        // 残片占用先记账再写入；预算不足时整报丢弃，避免大量流各留首片
+        // 把内存放大到 `udp_max_flows × 65507`（ADR-0018）。
+        let before = reassembly.buffered() as u64;
+        let result = reassembly.push(first, last, payload);
+        let after = reassembly.buffered() as u64;
+        match after.cmp(&before) {
+            std::cmp::Ordering::Greater => {
+                if !self.reassembly_budget.try_grow(after - before) {
+                    reassembly.discard_partial();
+                    self.reassembly_budget.release(before);
+                    self.reassembly_dropped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            }
+            std::cmp::Ordering::Less => self.reassembly_budget.release(before - after),
+            std::cmp::Ordering::Equal => {}
+        }
+        result
+    }
+
+    /// 取走并清零因重组预算丢弃的数据报数。
+    fn take_reassembly_dropped(&self) -> u64 {
+        self.reassembly_dropped.swap(0, Ordering::Relaxed)
+    }
+
+    fn release_reassembly(&self, slot: &StreamSlot) {
+        if let Some(reassembly) = slot.reassembly.as_ref() {
+            self.reassembly_budget.release(reassembly.buffered() as u64);
+        }
     }
 
     fn remove_stream(&self, stream_id: u32) {
-        self.streams.lock().expect("streams 锁").remove(&stream_id);
+        let removed = self.streams.lock().expect("streams 锁").remove(&stream_id);
+        if let Some(slot) = removed {
+            self.release_reassembly(&slot);
+        }
         self.stream_notify.notify_waiters();
     }
 
@@ -760,6 +801,7 @@ impl DataConnection {
     fn close_streams(&self) {
         let mut streams = self.streams.lock().expect("streams 锁");
         for (_, slot) in streams.drain() {
+            self.release_reassembly(&slot);
             let _ = slot.tx.try_send(StreamEvent::Closed);
         }
     }
@@ -1421,6 +1463,8 @@ async fn handle_data(
         stream_recv_initial: stream_window,
         admission: session.admission.clone(),
         admission_notify: session.admission_notify.clone(),
+        reassembly_budget: session.reassembly_budget.clone(),
+        reassembly_dropped: AtomicU64::new(0),
     });
     match session.add_data(connection.clone()) {
         AttachOutcome::Ok => {}
@@ -1450,9 +1494,13 @@ async fn handle_data(
     connection.mark_closed();
     connection.close_streams();
     session.remove_data(connection.id);
+    let reassembly_dropped = connection.take_reassembly_dropped();
     println!(
-        "客户端 {} session={} conn={} 数据连接已释放",
-        token.client_id, session.id, connection.id
+        "客户端 {} session={} conn={} 数据连接已释放（重组预算丢弃 {reassembly_dropped} 个数据报，当前占用 {} B）",
+        token.client_id,
+        session.id,
+        connection.id,
+        connection.reassembly_budget.used()
     );
     closed.store(true, Ordering::Relaxed);
     notify.notify_waiters();
@@ -1634,11 +1682,164 @@ async fn data_loop(
     }
 }
 
+/// UDP 数据报丢弃原因；用于分因计数与统计日志。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpDrop {
+    /// 源地址不在 `trusted_proxies`。
+    Untrusted,
+    /// 入口 PP 头非法。
+    ProxyInvalid,
+    /// 超过 `udp_max_datagram`。
+    Oversize,
+    /// 客户端未注册（没有 session）。
+    NoSession,
+    /// 达到 `udp_max_flows`。
+    FlowLimit,
+    /// 超过 `udp_rate_limit_pps`。
+    RateLimit,
+    /// `buffer_bytes` 本地准入不足。
+    Admission,
+    /// 每流队列满。
+    QueueFull,
+}
+
+impl UdpDrop {
+    const ALL: [Self; 8] = [
+        Self::Untrusted,
+        Self::ProxyInvalid,
+        Self::Oversize,
+        Self::NoSession,
+        Self::FlowLimit,
+        Self::RateLimit,
+        Self::Admission,
+        Self::QueueFull,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Untrusted => 0,
+            Self::ProxyInvalid => 1,
+            Self::Oversize => 2,
+            Self::NoSession => 3,
+            Self::FlowLimit => 4,
+            Self::RateLimit => 5,
+            Self::Admission => 6,
+            Self::QueueFull => 7,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Untrusted => "不可信来源",
+            Self::ProxyInvalid => "PP 头非法",
+            Self::Oversize => "超长",
+            Self::NoSession => "无会话",
+            Self::FlowLimit => "流数超限",
+            Self::RateLimit => "限速",
+            Self::Admission => "准入不足",
+            Self::QueueFull => "队列满",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct UdpDrops {
+    counts: [AtomicU64; UdpDrop::ALL.len()],
+}
+
+impl Default for UdpDrops {
+    fn default() -> Self {
+        Self {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+impl UdpDrops {
+    fn record(&self, reason: UdpDrop) {
+        self.counts[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> [u64; UdpDrop::ALL.len()] {
+        std::array::from_fn(|index| self.counts[index].load(Ordering::Relaxed))
+    }
+}
+
+fn format_drops(counts: &[u64; UdpDrop::ALL.len()]) -> String {
+    let parts: Vec<String> = UdpDrop::ALL
+        .iter()
+        .filter_map(|reason| {
+            let count = counts[reason.index()];
+            (count > 0).then(|| format!("{} {count}", reason.label()))
+        })
+        .collect();
+    if parts.is_empty() {
+        "无".to_owned()
+    } else {
+        parts.join("、")
+    }
+}
+
+/// 一条 UDP 隧道（或一条流）的收发包计数。
+#[derive(Debug, Default)]
+struct UdpCounters {
+    flows_started: AtomicU64,
+    in_datagrams: AtomicU64,
+    in_bytes: AtomicU64,
+    out_datagrams: AtomicU64,
+    out_bytes: AtomicU64,
+    drops: UdpDrops,
+}
+
+/// 统计快照，用于判断周期日志是否有变化。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct UdpSnapshot {
+    flows_started: u64,
+    in_datagrams: u64,
+    in_bytes: u64,
+    out_datagrams: u64,
+    out_bytes: u64,
+    drops: [u64; UdpDrop::ALL.len()],
+}
+
+impl UdpSnapshot {
+    fn drop_total(&self) -> u64 {
+        self.drops.iter().sum()
+    }
+}
+
+impl UdpCounters {
+    fn record_in(&self, bytes: usize) {
+        self.in_datagrams.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn record_out(&self, bytes: usize) {
+        self.out_datagrams.fetch_add(1, Ordering::Relaxed);
+        self.out_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn record_drop(&self, reason: UdpDrop) {
+        self.drops.record(reason);
+    }
+
+    fn snapshot(&self) -> UdpSnapshot {
+        UdpSnapshot {
+            flows_started: self.flows_started.load(Ordering::Relaxed),
+            in_datagrams: self.in_datagrams.load(Ordering::Relaxed),
+            in_bytes: self.in_bytes.load(Ordering::Relaxed),
+            out_datagrams: self.out_datagrams.load(Ordering::Relaxed),
+            out_bytes: self.out_bytes.load(Ordering::Relaxed),
+            drops: self.drops.snapshot(),
+        }
+    }
+}
+
 struct UdpTunnel {
     tunnel: Arc<Tunnel>,
     socket: Arc<UdpSocket>,
     flows: Mutex<HashMap<SocketAddr, Arc<UdpFlow>>>,
-    dropped: AtomicU64,
+    counters: UdpCounters,
 }
 
 struct UdpFlow {
@@ -1653,6 +1854,7 @@ struct UdpFlow {
     queued_bytes: AtomicU64,
     last_activity: Mutex<Instant>,
     rate: Mutex<RateBucket>,
+    counters: UdpCounters,
 }
 
 struct QueuedDatagram {
@@ -1734,27 +1936,40 @@ async fn run_udp_tunnel(
         tunnel: tunnel.clone(),
         socket,
         flows: Mutex::new(HashMap::new()),
-        dropped: AtomicU64::new(0),
+        counters: UdpCounters::default(),
     });
     let mut buf = vec![0u8; srcp_core::udp::MAX_DATAGRAM];
+    let mut stats = interval(UDP_STATS_INTERVAL);
+    stats.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_snapshot = UdpSnapshot::default();
     loop {
-        let (len, visitor) = match runtime.socket.recv_from(&mut buf).await {
-            Ok(value) => value,
-            Err(error) => {
-                eprintln!("UDP 隧道 {}/{} 接收失败：{error}", tunnel.user, tunnel.name);
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        let (len, visitor) = tokio::select! {
+            _ = stats.tick() => {
+                let snapshot = runtime.counters.snapshot();
+                if snapshot != last_snapshot {
+                    log_udp_tunnel_stats(&tunnel, &runtime, &snapshot);
+                    last_snapshot = snapshot;
+                }
                 continue;
             }
+            received = runtime.socket.recv_from(&mut buf) => match received {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("UDP 隧道 {}/{} 接收失败：{error}", tunnel.user, tunnel.name);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
         };
         let (visitor, reply, dst_override, payload_start) = if ingress_pp {
             if !app.config.trusted_proxies.contains(visitor.ip()) {
-                runtime.dropped.fetch_add(1, Ordering::Relaxed);
+                runtime.counters.record_drop(UdpDrop::Untrusted);
                 continue;
             }
             let info = match srcp_proxy::parse(&buf[..len], srcp_proxy::ProxyProtocol::V2) {
                 Ok(info) if info.protocol == srcp_proxy::Protocol::Datagram => info,
                 Ok(_) | Err(_) => {
-                    runtime.dropped.fetch_add(1, Ordering::Relaxed);
+                    runtime.counters.record_drop(UdpDrop::ProxyInvalid);
                     continue;
                 }
             };
@@ -1769,11 +1984,11 @@ async fn run_udp_tunnel(
         };
         let payload = &buf[payload_start..len];
         if payload.len() > tunnel.udp.max_datagram {
-            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            runtime.counters.record_drop(UdpDrop::Oversize);
             continue;
         }
         let Some(session) = app.session_for_client(&tunnel.client_id) else {
-            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            runtime.counters.record_drop(UdpDrop::NoSession);
             continue;
         };
 
@@ -1793,26 +2008,54 @@ async fn run_udp_tunnel(
                 reply,
                 dst_override,
             ) {
-                Some(flow) => flow,
+                Some(flow) => {
+                    runtime
+                        .counters
+                        .flows_started
+                        .fetch_add(1, Ordering::Relaxed);
+                    flow
+                }
                 None => {
-                    runtime.dropped.fetch_add(1, Ordering::Relaxed);
+                    runtime.counters.record_drop(UdpDrop::FlowLimit);
                     continue;
                 }
             },
         };
 
         if !flow.allow(tunnel.udp.rate_limit_pps) {
-            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            runtime.counters.record_drop(UdpDrop::RateLimit);
+            flow.counters.record_drop(UdpDrop::RateLimit);
             continue;
         }
         let Some(lease) = session.admission.try_lease(payload.len() as u32) else {
-            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+            runtime.counters.record_drop(UdpDrop::Admission);
+            flow.counters.record_drop(UdpDrop::Admission);
             continue;
         };
-        if !flow.enqueue(payload.to_vec(), lease) {
-            runtime.dropped.fetch_add(1, Ordering::Relaxed);
+        if flow.enqueue(payload.to_vec(), lease) {
+            runtime.counters.record_in(payload.len());
+            flow.counters.record_in(payload.len());
+        } else {
+            runtime.counters.record_drop(UdpDrop::QueueFull);
+            flow.counters.record_drop(UdpDrop::QueueFull);
         }
     }
+}
+
+fn log_udp_tunnel_stats(tunnel: &Tunnel, runtime: &UdpTunnel, snapshot: &UdpSnapshot) {
+    let active = runtime.flows.lock().expect("udp flows 锁").len();
+    println!(
+        "UDP 隧道 {}/{} 统计：当前流 {active}，新建 {}，收 {} 报/{} B，发 {} 报/{} B，丢弃 {}（{}）",
+        tunnel.user,
+        tunnel.name,
+        snapshot.flows_started,
+        snapshot.in_datagrams,
+        snapshot.in_bytes,
+        snapshot.out_datagrams,
+        snapshot.out_bytes,
+        snapshot.drop_total(),
+        format_drops(&snapshot.drops)
+    );
 }
 
 fn create_udp_flow(
@@ -1843,6 +2086,7 @@ fn create_udp_flow(
             tokens: f64::from(tunnel.tunnel.udp.rate_limit_pps),
             last: Instant::now(),
         }),
+        counters: UdpCounters::default(),
     });
     flows.insert(visitor, flow.clone());
     drop(flows);
@@ -1868,6 +2112,23 @@ async fn run_udp_flow(
         eprintln!(
             "UDP 隧道 {}/{} 访客 {visitor} 流结束：{error:#}",
             tunnel.tunnel.user, tunnel.tunnel.name
+        );
+    }
+
+    // 有丢弃时输出该流的计数，便于区分“队列满/限速/准入不足”；
+    // 无丢弃的正常流只计入隧道级周期统计，避免高 churn 场景刷屏。
+    let snapshot = flow.counters.snapshot();
+    if snapshot.drop_total() > 0 {
+        println!(
+            "UDP 隧道 {}/{} 访客 {visitor} 流关闭：收 {} 报/{} B，发 {} 报/{} B，丢弃 {}（{}）",
+            tunnel.tunnel.user,
+            tunnel.tunnel.name,
+            snapshot.in_datagrams,
+            snapshot.in_bytes,
+            snapshot.out_datagrams,
+            snapshot.out_bytes,
+            snapshot.drop_total(),
+            format_drops(&snapshot.drops)
         );
     }
 
@@ -1988,11 +2249,17 @@ async fn udp_flow_inner(
                             continue;
                         }
                         *flow.last_activity.lock().expect("last_activity 锁") = Instant::now();
-                        if let Err(error) = tunnel.socket.send_to(&bytes, flow.reply).await {
-                            eprintln!(
-                                "UDP 隧道 {}/{} 发往访客 {} 失败：{error}",
-                                tunnel.tunnel.user, tunnel.tunnel.name, flow.reply
-                            );
+                        match tunnel.socket.send_to(&bytes, flow.reply).await {
+                            Ok(_) => {
+                                tunnel.counters.record_out(bytes.len());
+                                flow.counters.record_out(bytes.len());
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "UDP 隧道 {}/{} 发往访客 {} 失败：{error}",
+                                    tunnel.tunnel.user, tunnel.tunnel.name, flow.reply
+                                );
+                            }
                         }
                         drop(lease);
                     }
@@ -2482,7 +2749,7 @@ fn fastrand_u64(app: &App) -> u64 {
 mod tests {
     use super::*;
 
-    fn connection(id: u64) -> Arc<DataConnection> {
+    fn connection_with_budget(id: u64, budget: u64) -> Arc<DataConnection> {
         let (tx, _rx) = mpsc::channel(1);
         Arc::new(DataConnection {
             id,
@@ -2503,7 +2770,13 @@ mod tests {
             stream_recv_initial: 256 * 1024,
             admission: Arc::new(Admission::new(32 * 1024 * 1024)),
             admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(ReassemblyBudget::new(budget)),
+            reassembly_dropped: AtomicU64::new(0),
         })
+    }
+
+    fn connection(id: u64) -> Arc<DataConnection> {
+        connection_with_budget(id, MAX_REASSEMBLY_BYTES)
     }
 
     fn session(max: u16) -> Session {
@@ -2516,6 +2789,7 @@ mod tests {
             max_data_connections: max,
             admission: Arc::new(Admission::new(32 * 1024 * 1024)),
             admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(ReassemblyBudget::new(MAX_REASSEMBLY_BYTES)),
         }
     }
 
@@ -2544,6 +2818,42 @@ mod tests {
         assert!(limiter.begin_handshake(ip).is_none());
         drop(permits);
         assert!(limiter.begin_handshake(ip).is_some());
+    }
+
+    #[test]
+    fn datagram_reassembly_budget_drops_and_releases() {
+        let connection = connection_with_budget(1, 8);
+        let (tx, _rx) = mpsc::channel(1);
+        let first = connection.allocate(tx, Proto::Udp).expect("流 1");
+        let (tx, _rx) = mpsc::channel(1);
+        let second = connection.allocate(tx, Proto::Udp).expect("流 2");
+
+        let start = srcp_core::udp::datagram_flags(true, false);
+        assert_eq!(
+            connection
+                .push_datagram(first, start, b"123456")
+                .expect("首片"),
+            None
+        );
+        assert_eq!(connection.reassembly_budget.used(), 6);
+        assert_eq!(connection.take_reassembly_dropped(), 0);
+
+        // 第二流的首片放不进剩余预算：整报丢弃，且不污染已占用的 6 字节。
+        assert_eq!(
+            connection
+                .push_datagram(second, start, b"abcdef")
+                .expect("超预算首片"),
+            None
+        );
+        assert_eq!(connection.reassembly_budget.used(), 6);
+        assert_eq!(connection.take_reassembly_dropped(), 1);
+        // 该流残片已被清空，后续中间片是协议错误。
+        let middle = srcp_core::udp::datagram_flags(false, true);
+        assert!(connection.push_datagram(second, middle, b"x").is_err());
+
+        // 关闭流时归还占用。
+        connection.remove_stream(first);
+        assert_eq!(connection.reassembly_budget.used(), 0);
     }
 
     #[test]

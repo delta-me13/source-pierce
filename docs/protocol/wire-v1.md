@@ -399,11 +399,12 @@ u16 error_code
 
 ## 8. UDP 转发
 
-- 映射键：`(client_id, user, tunnel, visitor_addr)`；映射值：`(data_conn, stream_id)` + 最后活跃时间。入口 PP 开启时 `visitor_addr` 取 PP 解析出的真实源地址。
+- 映射键：`(client_id, user, tunnel, visitor_addr)`；映射值：`(data_conn, stream_id)` + 最后活跃时间 + 收/发数据报与字节计数 + 分因丢弃计数。入口 PP 开启时 `visitor_addr` 取 PP 解析出的真实源地址。
 - 新映射：服务端分配流并发 `Open{user, tunnel, proto=1}`；客户端建立 connected UDP socket。
 - 超时：`udp_idle_timeout`（60 s）无双向数据报 → `Close{idle_timeout}`，删除映射；客户端同样按该超时关闭本地 socket。
 - 单隧道并发映射上限 `udp_max_flows`（4096），超出丢弃新访客数据报。
-- 队列：**服务端访客→隧道方向**每条流按 `udp_queue_depth`（数据报数）与 `udp_queue_bytes`（字节数）双上限排队，同时占用该客户端的 `buffer_bytes` 本地准入；任一上限不足时丢弃整个数据报，不阻塞数据连接。服务端反向与客户端隧道→目标方向只有固定深度的流事件通道 + `buffer_bytes` 准入，没有每流字节上限；客户端目标→隧道方向不设应用层队列，由数据连接写队列反压。当前不统计每流字节/包/丢弃数。
+- 队列：**服务端访客→隧道方向**每条流按 `udp_queue_depth`（数据报数）与 `udp_queue_bytes`（字节数）双上限排队，同时占用该客户端的 `buffer_bytes` 本地准入；任一上限不足时丢弃整个数据报，不阻塞数据连接。服务端反向与客户端隧道→目标方向只有固定深度的流事件通道 + `buffer_bytes` 准入，没有每流字节上限；客户端目标→隧道方向不设应用层队列，由数据连接写队列反压。计数：服务端每 60 s 输出隧道级统计（新建流、收/发报数与字节、分因丢弃），有丢弃的流在关闭时额外输出一条；客户端在流关闭且有超长丢弃时输出一条。
+- 分片重组：每会话所有 UDP 流的未完成分片共享 8 MiB 预算；预算不足时丢弃该数据报残片，不影响其他流。
 - PP 出口：`[[client.tunnel]].proxy_protocol = "v2"` 时，每个数据报写入 PP v2 `Protocol::Datagram` header，header + payload 必须在同一个 datagram 内；`v1` + UDP 是配置错误。IPv4 header 28 B、IPv6 52 B，业务 payload 上限为 `min(udp_max_datagram, 65507 - header_len)`，超限丢弃整个数据报。本地 UDP 服务必须逐个 datagram 解析。
 - PP 入口：`[[server.tunnel]].proxy_protocol = "v2"`，可配 `proxy_protocol_port` 使用独立端口；强制 `trusted_proxies`，按每个 datagram 独立解析，失败丢弃该数据报，不回退裸数据；KCP/QUIC 不做 PP。回包发往 socket 对端（反代/LB），不是声称的源地址。
 - `dst_addr`：取隧道 socket `local_addr()`；入口 PP 解析出 destination 时优先使用它。通配时为 `0.0.0.0`/`::`，端口为 `remote_port`。它是 best-effort，不是本地 `target`，也没有 `public_addr` 配置项。

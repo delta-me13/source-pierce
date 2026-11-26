@@ -8,11 +8,87 @@
 //!
 //! 本模块只处理字节，不做 I/O，也不依赖运行时。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::frame::flags;
 use crate::{Error, Result};
 
 /// UDP 业务 payload 的绝对上限（IPv4 最大 UDP payload）。
 pub const MAX_DATAGRAM: usize = 65_507;
+
+/// 每个会话所有 UDP 流的未完成分片总内存上限。
+///
+/// 合法流量里，一个数据报的分片在有序隧道上紧邻到达，残片存活时间很短；
+/// 8 MiB 足够容纳大量并发重组，同时把“大量流各留一个首片”的内存放大
+/// 限制在可与 `buffer_bytes` 相比的量级。
+pub const MAX_REASSEMBLY_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 跨流共享的分片重组预算。
+///
+/// 每个会话创建一份，所有 UDP 流在写入残片前申请、在收齐/丢弃后归还。
+/// 预算耗尽时丢弃该数据报的残片，而不是让内存无界增长（ADR-0018）。
+#[derive(Debug)]
+pub struct ReassemblyBudget {
+    used: AtomicU64,
+    limit: u64,
+}
+
+impl ReassemblyBudget {
+    /// 以 `limit` 字节创建预算。
+    pub const fn new(limit: u64) -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    /// 上限。
+    pub const fn limit(&self) -> u64 {
+        self.limit
+    }
+
+    /// 当前占用。
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// 尝试占用 `bytes`；超出上限时返回 `false` 且不改变占用。
+    pub fn try_grow(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut current = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 归还 `bytes`（下溢时归零）。
+    pub fn release(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                Some(current.saturating_sub(bytes))
+            })
+            .ok();
+    }
+}
 
 /// 一个分片在数据报中的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +181,20 @@ impl DatagramReassembler {
     /// 是否正在重组一个数据报。
     pub const fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// 当前残片占用的字节数。
+    pub fn buffered(&self) -> usize {
+        self.buffer.len()
+    }
+
+    /// 丢弃未完成的数据报并计数。
+    pub fn discard_partial(&mut self) {
+        if self.active {
+            self.discarded += 1;
+        }
+        self.buffer.clear();
+        self.active = false;
     }
 
     /// 送入一个分片；收齐时返回完整数据报。
@@ -217,5 +307,45 @@ mod tests {
     #[test]
     fn payload_over_limit_is_rejected() {
         assert!(fragments(&vec![0u8; MAX_DATAGRAM + 1], 1024).is_err());
+    }
+
+    #[test]
+    fn reassembler_reports_buffered_and_discards_partial() {
+        let mut reassembler = DatagramReassembler::new();
+        assert_eq!(reassembler.buffered(), 0);
+        assert_eq!(reassembler.push(true, false, b"abc").expect("首片"), None);
+        assert_eq!(reassembler.buffered(), 3);
+        reassembler.discard_partial();
+        assert_eq!(reassembler.buffered(), 0);
+        assert!(!reassembler.is_active());
+        assert_eq!(reassembler.discarded(), 1);
+        // 空闲状态下的丢弃不计数。
+        reassembler.discard_partial();
+        assert_eq!(reassembler.discarded(), 1);
+    }
+
+    #[test]
+    fn budget_limits_growth_and_releases() {
+        let budget = ReassemblyBudget::new(10);
+        assert!(budget.try_grow(6));
+        assert!(budget.try_grow(4));
+        assert_eq!(budget.used(), 10);
+        assert!(!budget.try_grow(1), "超过上限必须失败");
+        assert_eq!(budget.used(), 10);
+        budget.release(4);
+        assert_eq!(budget.used(), 6);
+        assert!(budget.try_grow(3));
+        // 归还超过占用时归零，不产生下溢。
+        budget.release(100);
+        assert_eq!(budget.used(), 0);
+        assert!(budget.try_grow(0));
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn budget_rejects_overflowing_reservations() {
+        let budget = ReassemblyBudget::new(u64::MAX);
+        assert!(budget.try_grow(u64::MAX));
+        assert!(!budget.try_grow(1));
     }
 }

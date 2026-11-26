@@ -21,7 +21,7 @@ use srcp_core::session::{
     Attach, Open, OpenAck, Ping, Register, RegisterAck, RegisterEntry, SessionCipher, SessionOpen,
     SessionSeal,
 };
-use srcp_core::udp::{DatagramReassembler, fragments};
+use srcp_core::udp::{DatagramReassembler, MAX_REASSEMBLY_BYTES, ReassemblyBudget, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{FramedRead, FramedStream, FramedWrite};
@@ -698,6 +698,7 @@ async fn run_data_connection(
         active_streams,
         pool_state.admission.clone(),
         pool_state.admission_notify.clone(),
+        pool_state.reassembly_budget.clone(),
     )
     .await;
     pool_state.unregister(&data_connection);
@@ -876,6 +877,7 @@ struct PoolState {
     next_id: AtomicU64,
     admission: Arc<Admission>,
     admission_notify: Arc<Notify>,
+    reassembly_budget: Arc<ReassemblyBudget>,
 }
 
 impl PoolState {
@@ -886,6 +888,7 @@ impl PoolState {
             next_id: AtomicU64::new(1),
             admission: Arc::new(Admission::new(buffer_bytes)),
             admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(ReassemblyBudget::new(MAX_REASSEMBLY_BYTES)),
         }
     }
 
@@ -955,6 +958,10 @@ struct DataConnection {
     stream_recv_initial: u32,
     admission: Arc<Admission>,
     admission_notify: Arc<Notify>,
+    /// 该客户端所有 UDP 流共享的分片重组预算。
+    reassembly_budget: Arc<ReassemblyBudget>,
+    /// 因重组预算不足而丢弃的数据报数量。
+    reassembly_dropped: AtomicU64,
 }
 
 struct StreamSlot {
@@ -1080,12 +1087,41 @@ impl DataConnection {
         };
         let first = flags & srcp_core::frame::flags::DATAGRAM_FIRST != 0;
         let last = flags & srcp_core::frame::flags::DATAGRAM_LAST != 0;
-        reassembly.push(first, last, payload)
+
+        // 残片先记账再写入；预算不足时丢弃整个数据报（ADR-0018）。
+        let before = reassembly.buffered() as u64;
+        let result = reassembly.push(first, last, payload);
+        let after = reassembly.buffered() as u64;
+        match after.cmp(&before) {
+            std::cmp::Ordering::Greater => {
+                if !self.reassembly_budget.try_grow(after - before) {
+                    reassembly.discard_partial();
+                    self.reassembly_budget.release(before);
+                    self.reassembly_dropped.fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
+            }
+            std::cmp::Ordering::Less => self.reassembly_budget.release(before - after),
+            std::cmp::Ordering::Equal => {}
+        }
+        result
+    }
+
+    fn release_reassembly(&self, slot: &StreamSlot) {
+        if let Some(reassembly) = slot.reassembly.as_ref() {
+            self.reassembly_budget.release(reassembly.buffered() as u64);
+        }
+    }
+
+    /// 取走并清零因重组预算丢弃的数据报数。
+    fn take_reassembly_dropped(&self) -> u64 {
+        self.reassembly_dropped.swap(0, Ordering::Relaxed)
     }
 
     fn remove_stream(&self, stream_id: u32) {
         let removed = self.streams.lock().expect("streams 锁").remove(&stream_id);
-        if removed.is_some() {
+        if let Some(slot) = removed {
+            self.release_reassembly(&slot);
             self.stats.active_streams.fetch_sub(1, Ordering::Relaxed);
             self.active_streams.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1095,6 +1131,7 @@ impl DataConnection {
         let mut streams = self.streams.lock().expect("streams 锁");
         let count = streams.len() as u32;
         for (_, slot) in streams.drain() {
+            self.release_reassembly(&slot);
             let _ = slot.tx.try_send(StreamEvent::Closed);
         }
         drop(streams);
@@ -1153,6 +1190,7 @@ async fn data_loop(
     active_streams: Arc<AtomicU32>,
     admission: Arc<Admission>,
     admission_notify: Arc<Notify>,
+    reassembly_budget: Arc<ReassemblyBudget>,
 ) -> Result<DataExit> {
     let data = Arc::new(DataConnection {
         connection: connection.clone(),
@@ -1168,6 +1206,8 @@ async fn data_loop(
         stream_recv_initial: stream_window,
         admission,
         admission_notify,
+        reassembly_budget,
+        reassembly_dropped: AtomicU64::new(0),
     });
     let result = data_loop_inner(
         config,
@@ -1180,6 +1220,14 @@ async fn data_loop(
     .await;
     connection.shutdown();
     data.close_streams();
+    let reassembly_dropped = data.take_reassembly_dropped();
+    if reassembly_dropped > 0 {
+        println!(
+            "数据连接 conn={} 重组预算丢弃 {reassembly_dropped} 个数据报（当前占用 {} B）",
+            connection.id,
+            data.reassembly_budget.used()
+        );
+    }
     if connection.draining.load(Ordering::Relaxed) {
         // 缩容/主动下线：服务端关闭后不再补建该槽位。
         return Ok(DataExit::Retired);
@@ -1581,6 +1629,12 @@ async fn udp_relay(
     let mut buf = vec![0u8; srcp_core::udp::MAX_DATAGRAM];
     let mut last_activity = Instant::now();
     let mut close_status: Option<Status> = None;
+    // 每流计数：`in` 是目标→隧道，`out` 是隧道→目标。
+    let mut in_datagrams = 0u64;
+    let mut in_bytes = 0u64;
+    let mut out_datagrams = 0u64;
+    let mut out_bytes = 0u64;
+    let mut dropped_oversize = 0u64;
 
     loop {
         if data.connection.closed.load(Ordering::Relaxed) {
@@ -1598,12 +1652,16 @@ async fn udp_relay(
                     Some(StreamEvent::Datagram { bytes, lease }) => {
                         last_activity = Instant::now();
                         if bytes.len() > max_business {
+                            dropped_oversize += 1;
+                            drop(lease);
                             continue;
                         }
                         let mut out = Vec::with_capacity(proxy_header.len() + bytes.len());
                         out.extend_from_slice(&proxy_header);
                         out.extend_from_slice(&bytes);
                         if out.len() > srcp_core::udp::MAX_DATAGRAM {
+                            dropped_oversize += 1;
+                            drop(lease);
                             continue;
                         }
                         drop(lease);
@@ -1615,6 +1673,8 @@ async fn udp_relay(
                             close_status = Some(Status::TargetUnreachable);
                             break;
                         }
+                        out_datagrams += 1;
+                        out_bytes += out.len() as u64;
                     }
                     Some(StreamEvent::Close(_)) => break,
                     Some(StreamEvent::Closed) | None => break,
@@ -1630,11 +1690,14 @@ async fn udp_relay(
                     Ok(n) => {
                         last_activity = Instant::now();
                         if n > max_business {
+                            dropped_oversize += 1;
                             continue;
                         }
                         if !send_datagram(&data.connection, stream_id, &buf[..n], data.connection.max_frame).await {
                             break;
                         }
+                        in_datagrams += 1;
+                        in_bytes += n as u64;
                     }
                     Err(error) => {
                         eprintln!(
@@ -1660,6 +1723,12 @@ async fn udp_relay(
                 Close::rst(status).encode().to_vec(),
             )
             .await;
+    }
+    if dropped_oversize > 0 {
+        println!(
+            "conn={} stream={stream_id} UDP 流关闭：收 {in_datagrams} 报/{in_bytes} B，发 {out_datagrams} 报/{out_bytes} B，超长丢弃 {dropped_oversize}",
+            data.connection.id
+        );
     }
     data.remove_stream(stream_id);
 }
