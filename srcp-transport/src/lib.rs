@@ -43,7 +43,7 @@ pub use backend::{Listener, Stream, accept, connect, spawn_connection};
 #[cfg(feature = "quic")]
 pub use backend::{
     QuicClientOptions, QuicIdentity, QuicListener, QuicServerOptions, bind_quic_server,
-    connect_quic,
+    bind_quic_server_with, connect_quic,
 };
 
 /// 当前后端的具体流类型。

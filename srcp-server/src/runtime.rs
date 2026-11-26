@@ -26,7 +26,7 @@ use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{
     FramedRead, FramedStream, FramedWrite, Listener, QuicIdentity, QuicServerOptions, Stream,
-    bind_quic_server,
+    bind_quic_server_with,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -191,11 +191,13 @@ async fn serve(config: Config) -> Result<()> {
                 key_der: cert.key_der,
             });
         }
-        let listener = bind_quic_server(
+        let limiter = app.limiter.clone();
+        let listener = bind_quic_server_with(
             address,
             QuicServerOptions {
                 identities: certificates,
             },
+            Arc::new(move |peer| limiter.record_failure(peer.ip())),
         )
         .with_context(|| format!("绑定 QUIC 控制端口 {address} 失败"))?;
         println!(
@@ -883,10 +885,7 @@ async fn run_control_listener(
     allowed: Arc<HashSet<[u8; 16]>>,
 ) {
     loop {
-        match listener
-            .accept_with_failure(|peer| app.limiter.record_failure(peer.ip()))
-            .await
-        {
+        match listener.accept().await {
             Ok(stream) => {
                 let app = app.clone();
                 let allowed = allowed.clone();

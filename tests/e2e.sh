@@ -73,7 +73,11 @@ cleanup() {
             kill "$pid" 2>/dev/null || true
         fi
     done
-    rm -rf "$TMP"
+    if [ -z "${KEEP:-}" ]; then
+        rm -rf "$TMP"
+    else
+        echo "保留现场：$TMP" >&2
+    fi
 }
 trap cleanup EXIT
 

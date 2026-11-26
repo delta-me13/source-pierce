@@ -15,7 +15,7 @@ pub use net::{Listener, Stream, accept, connect};
 #[cfg(feature = "quic")]
 pub use quic::{
     QuicClientOptions, QuicIdentity, QuicListener, QuicServerOptions, bind_quic_server,
-    connect_quic,
+    bind_quic_server_with, connect_quic,
 };
 pub use tcp::spawn_connection;
 

@@ -230,14 +230,6 @@ impl Listener {
 
     /// 接受一条新连接。
     pub async fn accept(&self) -> io::Result<Stream> {
-        self.accept_with_failure(|_| {}).await
-    }
-
-    /// 接受一条新连接；握手失败时把对端地址交给回调（TCP 不会失败上报）。
-    pub async fn accept_with_failure<F>(&self, on_failure: F) -> io::Result<Stream>
-    where
-        F: Fn(SocketAddr),
-    {
         match self {
             Self::Tcp(listener) => {
                 let (stream, peer) = listener.accept().await?;
@@ -245,7 +237,7 @@ impl Listener {
                 Ok(Stream::tcp(stream, peer, local))
             }
             #[cfg(feature = "quic")]
-            Self::Quic(listener) => Ok(Stream::quic(listener.accept_with(on_failure).await?)),
+            Self::Quic(listener) => Ok(Stream::quic(listener.accept().await?)),
         }
     }
 }

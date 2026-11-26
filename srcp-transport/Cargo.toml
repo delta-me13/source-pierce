@@ -25,7 +25,7 @@ compio-backend = ["dep:compio"]
 [dependencies]
 srcp-core = { workspace = true, optional = true }
 
-tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util"] }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util", "sync"] }
 compio = { workspace = true, optional = true, features = ["runtime", "net"] }
 
 quinn = { workspace = true, optional = true }
