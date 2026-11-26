@@ -2,8 +2,10 @@
 
 //! `srcp-server` 入口。
 //!
-//! P0 只启用 Tokio + TCP；Compio 构建保留骨架，真正的 Compio 实现从 P5 开始。
+//! P3 启用 Tokio + TCP/QUIC；Compio 构建保留骨架，真正的 Compio 实现从 P5 开始。
 
+#[cfg(feature = "tokio-backend")]
+mod cert;
 mod config;
 mod keygen;
 mod trust;
@@ -20,6 +22,7 @@ const USAGE: &str = "\
   srcp-server --config srcp-server.toml
   srcp-server keygen --out keys/server-k1.key
   srcp-server token
+  srcp-server cert gen --config srcp-server.toml --identity k1 --out certs/k1.pem
   srcp-server --version
 ";
 
@@ -46,6 +49,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("keygen") => keygen::keygen_cli(&args[1..]),
+        #[cfg(feature = "tokio-backend")]
+        Some("cert") => cert::cert_cli(&args[1..]),
         Some("token") => {
             if args.len() != 1 {
                 bail!("token 命令不接受额外参数");
@@ -74,5 +79,5 @@ fn run_server(config: config::Config) -> Result<()> {
 
 #[cfg(not(feature = "tokio-backend"))]
 fn run_server(_config: config::Config) -> Result<()> {
-    bail!("P0 只实现 Tokio 后端；Compio 后端从 P5 开始")
+    bail!("P3 只实现 Tokio 后端；Compio 后端从 P5 开始")
 }

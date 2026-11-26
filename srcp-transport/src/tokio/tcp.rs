@@ -1,26 +1,8 @@
-//! Tokio 的 TCP 传输。
+//! Tokio 后端通用工具。
 //!
-//! 骨架阶段直接复用 `tokio::net::TcpStream`；TLS（TCP）与多路复用由后续
-//! driver 组合，不在这里加包装。
+//! 具体的连接类型见 [`crate::Stream`] 与 [`crate::Listener`]。
 
 use std::future::Future;
-use std::io;
-use std::net::SocketAddr;
-
-/// 监听器。
-pub use tokio::net::TcpListener as Listener;
-/// 已建立的 TCP 流。
-pub use tokio::net::TcpStream as Stream;
-
-/// 连接对端。
-pub async fn connect(addr: SocketAddr) -> io::Result<Stream> {
-    Stream::connect(addr).await
-}
-
-/// 接受一条新连接。
-pub async fn accept(listener: &Listener) -> io::Result<(Stream, SocketAddr)> {
-    listener.accept().await
-}
 
 /// 把一条连接的任务交给 Tokio 运行时。
 pub fn spawn_connection<F>(future: F) -> tokio::task::JoinHandle<F::Output>

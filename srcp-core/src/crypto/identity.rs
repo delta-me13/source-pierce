@@ -126,6 +126,8 @@ impl PublicKey {
 pub struct IdentityKey {
     key_pair: EcdsaKeyPair,
     public: PublicKey,
+    /// 原始 PKCS#8 DER；QUIC 自签证书需要同一把私钥，避免重复读盘。
+    pkcs8: Vec<u8>,
 }
 
 impl std::fmt::Debug for IdentityKey {
@@ -156,7 +158,11 @@ impl IdentityKey {
             .map_err(|_| Error::InvalidKey("PKCS#8 不是有效的 P-256 ECDSA 私钥"))?;
         let point = key_pair.public_key().as_ref();
         let public = PublicKey::from_spki_der(point)?;
-        Ok(Self { key_pair, public })
+        Ok(Self {
+            key_pair,
+            public,
+            pkcs8: der.to_vec(),
+        })
     }
 
     /// 生成新身份，并返回 PKCS#8 DER 供落盘。
@@ -168,7 +174,20 @@ impl IdentityKey {
                 .map_err(|_| Error::Crypto("ECDSA 密钥加载失败"))?;
         let point = key_pair.public_key().as_ref();
         let public = PublicKey::from_spki_der(point)?;
-        Ok((Self { key_pair, public }, pkcs8.as_ref().to_vec()))
+        let der = pkcs8.as_ref().to_vec();
+        Ok((
+            Self {
+                key_pair,
+                public,
+                pkcs8: der.clone(),
+            },
+            der,
+        ))
+    }
+
+    /// 原始 PKCS#8 DER。
+    pub fn pkcs8_der(&self) -> &[u8] {
+        &self.pkcs8
     }
 
     /// 对应公钥。

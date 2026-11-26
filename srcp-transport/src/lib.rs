@@ -7,9 +7,6 @@
 //!   [`spawn_connection`]；
 //! - [`TunnelStream`] 是当前后端的具体类型别名，不是 `dyn`，也没有 `Send` 约束；
 //! - 换后端 = 换二进制，运行时不切换。
-//!
-//! 当前骨架只接入了 TCP（`tcp` feature）。KCP / QUIC 将在 P3–P6 加入；
-//! 届时 `Stream` 会从类型别名演进为与后端无关的具体枚举（仍然不使用 `dyn`）。
 
 #![forbid(unsafe_code)]
 
@@ -19,8 +16,11 @@ compile_error!("srcp-transport: tokio-backend 与 compio-backend 互斥，只能
 #[cfg(not(any(feature = "tokio-backend", feature = "compio-backend")))]
 compile_error!("srcp-transport: 必须启用 tokio-backend 或 compio-backend 之一");
 
-#[cfg(not(feature = "tcp"))]
-compile_error!("srcp-transport: 当前骨架仅实现 tcp 传输，请启用 tcp feature");
+#[cfg(not(any(feature = "tcp", feature = "quic")))]
+compile_error!("srcp-transport: 至少启用 tcp 或 quic 传输");
+
+#[cfg(all(feature = "quic", feature = "compio-backend"))]
+compile_error!("srcp-transport: quic 目前只接入了 tokio-backend（P3）");
 
 #[cfg(feature = "tokio-backend")]
 #[path = "tokio/mod.rs"]
@@ -36,16 +36,21 @@ pub use backend::BACKEND;
 #[cfg(feature = "tokio-backend")]
 pub use backend::{FramedRead, FramedStream, FramedWrite};
 #[cfg(all(
-    feature = "tcp",
+    any(feature = "tcp", feature = "quic"),
     any(feature = "tokio-backend", feature = "compio-backend")
 ))]
 pub use backend::{Listener, Stream, accept, connect, spawn_connection};
+#[cfg(feature = "quic")]
+pub use backend::{
+    QuicClientOptions, QuicIdentity, QuicListener, QuicServerOptions, bind_quic_server,
+    connect_quic,
+};
 
 /// 当前后端的具体流类型。
 ///
 /// 上层用它做泛型单态化；不要在这里引入 `Box<dyn ...>`。
 #[cfg(all(
-    feature = "tcp",
+    any(feature = "tcp", feature = "quic"),
     any(feature = "tokio-backend", feature = "compio-backend")
 ))]
 pub type TunnelStream = Stream;

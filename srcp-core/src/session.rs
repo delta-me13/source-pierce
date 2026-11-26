@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::frame::{Frame, FrameHeader, FrameType};
+use crate::frame::{Frame, FrameHeader, FrameType, Phase, Transport};
 use crate::wire::{Addr, GoAwayCode, Proto, Reader, Status, Writer};
 use crate::{Error, Result};
 
@@ -712,6 +712,195 @@ impl SessionOpen {
     }
 }
 
+/// 会话帧编解码器：TCP/KCP 走应用层 AEAD，QUIC 走明文（由 TLS 保护）。
+///
+/// 两者对外暴露同一组 `seal` / `open_frame` / `wire_max_payload`，运行时不需要
+/// 为传输分叉；QUIC 只是把 AEAD 与压缩分开处理。
+pub enum SessionCodec {
+    /// 应用层 AEAD + 可选 zstd。
+    Sealed(Box<SessionCipher>),
+    /// 明文 + 可选 zstd；QUIC 使用。
+    Plain { max_frame: u32, zstd: bool },
+}
+
+impl SessionCodec {
+    /// 应用层 AEAD 编解码器。
+    pub fn sealed(
+        keys: crate::crypto::SessionKeys,
+        is_client: bool,
+        suite: crate::crypto::AeadAlgorithm,
+        max_frame: u32,
+        zstd: bool,
+    ) -> Result<Self> {
+        Ok(Self::Sealed(Box::new(SessionCipher::new(
+            keys, is_client, suite, max_frame, zstd,
+        )?)))
+    }
+
+    /// 明文编解码器；`max_frame` 仍需限制在协商范围内。
+    pub fn plain(max_frame: u32, zstd: bool) -> Result<Self> {
+        if !(crate::crypto::MIN_MAX_FRAME..=crate::crypto::MAX_MAX_FRAME).contains(&max_frame) {
+            return Err(Error::Malformed("max_frame 必须在 1 KiB–64 KiB"));
+        }
+        Ok(Self::Plain { max_frame, zstd })
+    }
+
+    /// 明文帧上限。
+    pub const fn max_frame(&self) -> u32 {
+        match self {
+            Self::Sealed(cipher) => cipher.max_frame(),
+            Self::Plain { max_frame, .. } => *max_frame,
+        }
+    }
+
+    /// 拆成发送半与接收半。
+    pub fn split(self) -> (SessionWrite, SessionRead) {
+        match self {
+            Self::Sealed(cipher) => {
+                let (seal, open) = cipher.split();
+                (
+                    SessionWrite::Sealed(Box::new(seal)),
+                    SessionRead::Sealed(Box::new(open)),
+                )
+            }
+            Self::Plain { max_frame, zstd } => (
+                SessionWrite::Plain { max_frame, zstd },
+                SessionRead::Plain { max_frame, zstd },
+            ),
+        }
+    }
+}
+
+/// 发送半。
+pub enum SessionWrite {
+    /// AEAD + 可选压缩。
+    Sealed(Box<SessionSeal>),
+    /// 明文 + 可选压缩。
+    Plain { max_frame: u32, zstd: bool },
+}
+
+impl SessionWrite {
+    /// 编码一个业务帧。
+    pub fn seal(
+        &mut self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        plaintext: &[u8],
+    ) -> Result<Frame> {
+        match self {
+            Self::Sealed(seal) => seal.seal(frame_type, flags, stream_id, plaintext),
+            Self::Plain { max_frame, zstd } => {
+                if plaintext.len() > *max_frame as usize {
+                    return Err(Error::FrameTooLarge {
+                        len: plaintext.len() as u32,
+                        max: *max_frame,
+                    });
+                }
+                let mut flags = flags & !crate::frame::flags::AEAD;
+                let compressed = if *zstd && plaintext.len() >= 128 {
+                    let candidate = crate::compression::compress(plaintext)?;
+                    if candidate.len() < plaintext.len() {
+                        flags |= crate::frame::flags::COMPRESSED;
+                        Some(candidate)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let payload = compressed.as_deref().unwrap_or(plaintext);
+                let header = FrameHeader::new(
+                    frame_type,
+                    flags,
+                    stream_id,
+                    u32::try_from(payload.len()).map_err(|_| Error::Malformed("payload 过长"))?,
+                )?;
+                header.validate_semantics(Transport::Quic, Phase::Established)?;
+                Frame::new(header, Bytes::copy_from_slice(payload))
+            }
+        }
+    }
+
+    /// 明文帧上限。
+    pub const fn max_frame(&self) -> u32 {
+        match self {
+            Self::Sealed(seal) => seal.max_frame(),
+            Self::Plain { max_frame, .. } => *max_frame,
+        }
+    }
+}
+
+/// 接收半。
+pub enum SessionRead {
+    /// AEAD + 解压。
+    Sealed(Box<SessionOpen>),
+    /// 明文 + 解压。
+    Plain { max_frame: u32, zstd: bool },
+}
+
+impl SessionRead {
+    /// 明文帧上限。
+    pub const fn max_frame(&self) -> u32 {
+        match self {
+            Self::Sealed(open) => open.max_frame(),
+            Self::Plain { max_frame, .. } => *max_frame,
+        }
+    }
+
+    /// 在线路上允许出现的 payload 上限（AEAD 帧含 nonce 与 tag）。
+    pub const fn wire_max_payload(&self) -> u32 {
+        match self {
+            Self::Sealed(open) => open
+                .max_frame()
+                .saturating_add(crate::crypto::AEAD_OVERHEAD as u32),
+            Self::Plain { max_frame, .. } => *max_frame,
+        }
+    }
+
+    /// 解码一个业务帧；QUIC 明文帧校验 `Transport::Quic` 语义。
+    pub fn open_frame(&mut self, frame: &Frame) -> Result<Frame> {
+        match self {
+            Self::Sealed(open) => open.open_frame(frame),
+            Self::Plain { max_frame, zstd } => {
+                let header = frame.header();
+                header.validate_semantics(Transport::Quic, Phase::Established)?;
+                if header.payload_len() > *max_frame {
+                    return Err(Error::FrameTooLarge {
+                        len: header.payload_len(),
+                        max: *max_frame,
+                    });
+                }
+                if header.is_compressed() && !*zstd {
+                    return Err(Error::InvalidFrameFlags {
+                        frame_type: header.frame_type(),
+                        flags: header.flags(),
+                        reason: "未协商 zstd 却置压缩位",
+                    });
+                }
+                let plaintext = if header.is_compressed() {
+                    Bytes::from(crate::compression::decompress(frame.payload(), *max_frame)?)
+                } else {
+                    if frame.payload().len() > *max_frame as usize {
+                        return Err(Error::FrameTooLarge {
+                            len: frame.payload().len() as u32,
+                            max: *max_frame,
+                        });
+                    }
+                    Bytes::copy_from_slice(frame.payload())
+                };
+                let header = FrameHeader::new(
+                    header.frame_type(),
+                    header.flags(),
+                    header.stream_id(),
+                    u32::try_from(plaintext.len()).map_err(|_| Error::Malformed("payload 过长"))?,
+                )?;
+                Frame::new(header, plaintext)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod cipher_tests {
     use super::*;
@@ -769,5 +958,52 @@ mod cipher_tests {
         let mut client = SessionCipher::new(keys(), true, AeadAlgorithm::Aes256Gcm, 1024, false)
             .expect("客户端");
         assert!(client.seal(FrameType::Data, 0, 1, &[0u8; 1025]).is_err());
+    }
+
+    #[test]
+    fn plain_codec_roundtrip_and_compresses() {
+        let (mut write, mut read) = SessionCodec::plain(4096, true).expect("明文").split();
+        let data = vec![b'a'; 2048];
+        let frame = write.seal(FrameType::Data, 0, 7, &data).expect("编码明文");
+        assert!(!frame.header().is_aead());
+        assert!(frame.header().is_compressed());
+        assert_eq!(frame.stream_id(), 7);
+        let opened = read.open_frame(&frame).expect("解码明文");
+        assert!(!opened.header().is_aead());
+        assert_eq!(opened.payload(), data.as_slice());
+    }
+
+    #[test]
+    fn plain_codec_rejects_aead_flag() {
+        let (_, mut read) = SessionCodec::plain(4096, false).expect("明文").split();
+        let header =
+            FrameHeader::new(FrameType::Data, crate::frame::flags::AEAD, 1, 3).expect("帧头");
+        let frame = Frame::new(header, Bytes::from_static(b"abc")).expect("帧");
+        assert!(read.open_frame(&frame).is_err());
+    }
+
+    #[test]
+    fn plain_codec_rejects_unnegotiated_compression() {
+        let (mut write, _) = SessionCodec::plain(4096, true).expect("写").split();
+        let (_, mut read) = SessionCodec::plain(4096, false).expect("读").split();
+        let frame = write
+            .seal(FrameType::Data, 0, 1, &[b'a'; 512])
+            .expect("压缩帧");
+        assert!(read.open_frame(&frame).is_err());
+    }
+
+    #[test]
+    fn codec_reports_wire_limit_per_transport() {
+        let sealed = SessionCodec::sealed(keys(), true, AeadAlgorithm::Aes256Gcm, 4096, false)
+            .expect("密封");
+        let (_, read) = sealed.split();
+        assert_eq!(
+            read.wire_max_payload(),
+            4096 + crate::crypto::AEAD_OVERHEAD as u32
+        );
+
+        let plain = SessionCodec::plain(4096, false).expect("明文");
+        let (_, read) = plain.split();
+        assert_eq!(read.wire_max_payload(), 4096);
     }
 }

@@ -1,15 +1,23 @@
 //! Tokio 后端。
 //!
-//! 只在本模块内出现 Tokio 类型；上层通过 [`crate`] 的重导出使用。
+//! 只在本模块内出现 Tokio / quinn 类型；上层通过 [`crate`] 的重导出使用。
 
-#[cfg(feature = "tcp")]
+#[cfg(any(feature = "tcp", feature = "quic"))]
 pub mod framed;
-#[cfg(feature = "tcp")]
+pub mod net;
+#[cfg(feature = "quic")]
+pub mod quic;
 pub mod tcp;
 
-#[cfg(feature = "tcp")]
+#[cfg(any(feature = "tcp", feature = "quic"))]
 pub use framed::{FramedRead, FramedStream, FramedWrite};
-pub use tcp::{Listener, Stream, accept, connect, spawn_connection};
+pub use net::{Listener, Stream, accept, connect};
+#[cfg(feature = "quic")]
+pub use quic::{
+    QuicClientOptions, QuicIdentity, QuicListener, QuicServerOptions, bind_quic_server,
+    connect_quic,
+};
+pub use tcp::spawn_connection;
 
 /// 编译进来的后端名称，用于启动日志与 `--version`。
 pub const BACKEND: &str = "tokio";

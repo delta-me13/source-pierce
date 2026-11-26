@@ -1,7 +1,6 @@
 //! 服务端 TOML 配置加载与校验。
 //!
-//! P0 只启用 TCP；`listen_kcp` / `listen_quic` 若出现会明确报错，避免静默忽略
-//! 用户以为已启用的传输。
+//! P3 启用 TCP 与 QUIC；`listen_kcp` 仍明确报错，避免静默忽略用户以为已启用的传输。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -207,6 +206,10 @@ pub struct Identity {
     pub public: PublicKey,
     /// 该身份暴露的 TCP 控制端口。
     pub listen_tcp: Option<SocketAddr>,
+    /// 该身份暴露的 QUIC 控制端口。
+    pub listen_quic: Option<SocketAddr>,
+    /// 可选的 QUIC 证书 PEM；为空时启动期用私钥自签。
+    pub cert: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Identity {
@@ -215,6 +218,8 @@ impl std::fmt::Debug for Identity {
             .field("id", &self.id)
             .field("key_id", &hex_lower(&self.public.key_id()))
             .field("listen_tcp", &self.listen_tcp)
+            .field("listen_quic", &self.listen_quic)
+            .field("cert", &self.cert)
             .finish_non_exhaustive()
     }
 }
@@ -350,9 +355,9 @@ impl Config {
             if !aliases.insert(identity.id.clone()) {
                 bail!("重复的 identity id：{}", identity.id);
             }
-            if identity.listen_kcp.is_some() || identity.listen_quic.is_some() {
+            if identity.listen_kcp.is_some() {
                 bail!(
-                    "identity {} 配置了 KCP/QUIC；P0 只实现 TCP，请先移除 listen_kcp/listen_quic",
+                    "identity {} 配置了 KCP；P4 才实现 KCP，请先移除 listen_kcp",
                     identity.id
                 );
             }
@@ -377,18 +382,27 @@ impl Config {
                 }
                 None => None,
             };
-            if identity.cert.is_some() {
-                // P0 不启动 QUIC；证书字段保留到 P3，不因它失败。
-            }
+            let listen_quic = match identity.listen_quic {
+                Some(address) => {
+                    has_listener = true;
+                    Some(address.parse().with_context(|| {
+                        format!("identity {} 的 listen_quic 非法：{address}", identity.id)
+                    })?)
+                }
+                None => None,
+            };
+            let cert = identity.cert.map(|path| resolve(base, &path));
             identities.push(Arc::new(Identity {
                 id: identity.id,
                 key,
                 public,
                 listen_tcp,
+                listen_quic,
+                cert,
             }));
         }
         if !has_listener {
-            bail!("至少一个 [[server.identity]] 必须配置 listen_tcp");
+            bail!("至少一个 [[server.identity]] 必须配置 listen_tcp 或 listen_quic");
         }
 
         let identity_aliases: HashSet<String> = identities

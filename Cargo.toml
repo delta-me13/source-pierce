@@ -29,6 +29,13 @@ srcp-core = { path = "srcp-core" }
 srcp-proxy = { path = "srcp-proxy" }
 srcp-transport = { path = "srcp-transport", default-features = false }
 
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls-pki-types = "1"
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+time = "0.3"
+
 tokio = { version = "1", default-features = false }
 compio = { version = "0.19", default-features = false }
 

@@ -2,7 +2,7 @@
 
 //! `srcp-client` 入口。
 //!
-//! P0 只启用 Tokio + TCP；Compio 构建保留骨架，真正的 Compio 实现从 P5 开始。
+//! P3 启用 Tokio + TCP/QUIC；Compio 构建保留骨架，真正的 Compio 实现从 P5 开始。
 
 mod config;
 
@@ -63,5 +63,5 @@ fn run_client(config: config::Config) -> Result<()> {
 
 #[cfg(not(feature = "tokio-backend"))]
 fn run_client(_config: config::Config) -> Result<()> {
-    bail!("P0 只实现 Tokio 后端；Compio 后端从 P5 开始")
+    bail!("P3 只实现 Tokio 后端；Compio 后端从 P5 开始")
 }

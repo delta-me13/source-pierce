@@ -1,4 +1,4 @@
-//! P1 服务端运行时：控制连接、数据连接池、三层流控、入口转发与出口 PP。
+//! P3 服务端运行时：TCP/QUIC 控制连接、数据连接池、三层流控、入口转发与出口 PP。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -18,13 +18,16 @@ use srcp_core::handshake::{
     HandshakeError, MAX_HANDSHAKE_PAYLOAD, ServerConfig, ServerHandshake, decode_hello,
 };
 use srcp_core::session::{
-    Attach, MAX_TUNNELS, Open, Ping, Register, RegisterAck, RegisterAckEntry, SessionCipher,
-    SessionOpen, SessionSeal,
+    Attach, MAX_TUNNELS, Open, Ping, Register, RegisterAck, RegisterAckEntry, SessionCodec,
+    SessionRead, SessionWrite,
 };
 use srcp_core::udp::{DatagramReassembler, MAX_REASSEMBLY_BYTES, ReassemblyBudget, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
-use srcp_transport::{FramedRead, FramedStream, FramedWrite};
+use srcp_transport::{
+    FramedRead, FramedStream, FramedWrite, Listener, QuicIdentity, QuicServerOptions, Stream,
+    bind_quic_server,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, Semaphore, mpsc};
@@ -136,30 +139,73 @@ async fn serve(config: Config) -> Result<()> {
         }
     }
 
-    // 同一 TCP 地址的多个 identity 合并到一个监听器。
-    let mut groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
+    // 同一地址的多个 identity 合并到一个监听器：TCP 按 key_id 选身份，
+    // QUIC 按 SNI 选证书（ADR-0016）。
+    let mut tcp_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
+    let mut quic_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
     for identity in &app.config.identities {
         if let Some(address) = identity.listen_tcp {
-            groups.entry(address).or_default().push(identity.clone());
+            tcp_groups
+                .entry(address)
+                .or_default()
+                .push(identity.clone());
+        }
+        if let Some(address) = identity.listen_quic {
+            quic_groups
+                .entry(address)
+                .or_default()
+                .push(identity.clone());
         }
     }
-    if groups.is_empty() {
-        anyhow::bail!("没有可监听的 TCP 控制地址");
+    if tcp_groups.is_empty() && quic_groups.is_empty() {
+        anyhow::bail!("没有可监听的 TCP/QUIC 控制地址");
     }
 
     let mut control_listeners = Vec::new();
-    for (address, identities) in groups {
+    for (address, identities) in tcp_groups {
         let listener = tokio::net::TcpListener::bind(address)
             .await
-            .with_context(|| format!("绑定控制端口 {address} 失败"))?;
+            .with_context(|| format!("绑定 TCP 控制端口 {address} 失败"))?;
         println!(
-            "控制监听 {address}，identity={:?}",
+            "TCP 控制监听 {address}，identity={:?}",
             identities
                 .iter()
                 .map(|id| id.id.clone())
                 .collect::<Vec<_>>()
         );
-        control_listeners.push((address, listener, identities));
+        control_listeners.push((address, Listener::Tcp(listener), identities));
+    }
+    for (address, identities) in quic_groups {
+        let mut certificates = Vec::with_capacity(identities.len());
+        for identity in &identities {
+            let cert = crate::cert::identity_cert(identity)?;
+            println!(
+                "QUIC 证书 identity={} SNI={} pin={}",
+                identity.id,
+                cert.server_name,
+                crate::cert::pin_hex(identity)
+            );
+            certificates.push(QuicIdentity {
+                server_name: cert.server_name,
+                cert_der: cert.cert_der,
+                key_der: cert.key_der,
+            });
+        }
+        let listener = bind_quic_server(
+            address,
+            QuicServerOptions {
+                identities: certificates,
+            },
+        )
+        .with_context(|| format!("绑定 QUIC 控制端口 {address} 失败"))?;
+        println!(
+            "QUIC 控制监听 {address}，identity={:?}",
+            identities
+                .iter()
+                .map(|id| id.id.clone())
+                .collect::<Vec<_>>()
+        );
+        control_listeners.push((address, Listener::Quic(listener), identities));
     }
 
     for (tunnel, listener, ingress_pp) in tunnel_listeners {
@@ -833,17 +879,20 @@ enum StreamEvent {
 async fn run_control_listener(
     app: Arc<App>,
     address: SocketAddr,
-    listener: tokio::net::TcpListener,
+    listener: Listener,
     allowed: Arc<HashSet<[u8; 16]>>,
 ) {
     loop {
-        match srcp_transport::accept(&listener).await {
-            Ok((stream, peer)) => {
+        match listener
+            .accept_with_failure(|peer| app.limiter.record_failure(peer.ip()))
+            .await
+        {
+            Ok(stream) => {
                 let app = app.clone();
                 let allowed = allowed.clone();
+                let peer = stream.peer_addr();
                 srcp_transport::spawn_connection(async move {
-                    if let Err(error) = handle_connection(app, stream, peer, address, allowed).await
-                    {
+                    if let Err(error) = handle_connection(app, stream, address, allowed).await {
                         eprintln!("连接 {peer} -> {address} 结束：{error:#}");
                     }
                 });
@@ -859,7 +908,7 @@ async fn run_control_listener(
 struct ServerLink {
     token: Arc<Token>,
     identity: Arc<Identity>,
-    cipher: SessionCipher,
+    codec: SessionCodec,
     stream_window: u32,
     connection_window: u32,
     buffer_bytes: u32,
@@ -867,17 +916,19 @@ struct ServerLink {
 
 async fn handle_connection(
     app: Arc<App>,
-    stream: TcpStream,
-    peer: SocketAddr,
+    stream: Stream,
     local: SocketAddr,
     allowed: Arc<HashSet<[u8; 16]>>,
 ) -> Result<()> {
+    let peer = stream.peer_addr();
+    let quic = stream.quic_info().cloned();
+    let framed_transport = stream.transport();
     let mut framed = FramedStream::new(stream);
     let Some(permit) = app.limiter.begin_handshake(peer.ip()) else {
         eprintln!("连接 {peer} 被握手限速拒绝");
         return Ok(());
     };
-    let link = match server_handshake(&app, &mut framed, &allowed).await {
+    let link = match server_handshake(&app, &mut framed, &allowed, framed_transport).await {
         Ok(value) => value,
         Err(error) => {
             app.limiter.record_failure(peer.ip());
@@ -886,8 +937,17 @@ async fn handle_connection(
         }
     };
 
+    if let Some(info) = &quic {
+        println!(
+            "QUIC 连接 {peer} 已认证：identity={}，SNI={}，ALPN={}",
+            link.identity.id,
+            info.server_name.as_deref().unwrap_or("<none>"),
+            info.alpn.as_deref().unwrap_or("<none>")
+        );
+    }
+
     let (mut read, write) = framed.into_split();
-    let (seal, mut open) = link.cipher.split();
+    let (seal, mut open) = link.codec.split();
     let max_frame = open.max_frame();
     let (tx, rx) = mpsc::channel(256);
     let closed = Arc::new(AtomicBool::new(false));
@@ -931,6 +991,7 @@ async fn handle_connection(
                 local,
                 max_frame,
                 link.buffer_bytes,
+                framed_transport,
             )
             .await
         }
@@ -977,6 +1038,7 @@ async fn server_handshake(
     app: &Arc<App>,
     framed: &mut FramedStream,
     allowed: &HashSet<[u8; 16]>,
+    transport: Transport,
 ) -> CoreResult<ServerLink> {
     let hello_frame = read_handshake(framed).await?;
     // 版本是 Hello 的前 2 字节；在解析完整 v1 布局之前先判断，
@@ -1014,7 +1076,7 @@ async fn server_handshake(
     }
 
     let mut handshake = ServerHandshake::new(ServerConfig {
-        transport: Transport::Tcp,
+        transport,
         caps: Caps::from_bits(caps::ZSTD),
         required_caps: Caps::NONE,
         suites: vec![AeadAlgorithm::preferred(), other_suite()],
@@ -1031,16 +1093,17 @@ async fn server_handshake(
     let (auth_ack, mut established) = handshake.finish(&auth_frame)?;
     write_handshake(framed, &auth_ack).await?;
 
-    let keys = established
-        .session_keys
-        .take()
-        .ok_or(Error::BadEcdhKey(0))?;
     let zstd = established.caps.has_zstd();
-    let cipher = SessionCipher::new(keys, false, established.suite, established.max_frame, zstd)?;
+    let codec = match established.session_keys.take() {
+        Some(keys) => {
+            SessionCodec::sealed(keys, false, established.suite, established.max_frame, zstd)?
+        }
+        None => SessionCodec::plain(established.max_frame, zstd)?,
+    };
     Ok(ServerLink {
         token,
         identity,
-        cipher,
+        codec,
         stream_window: established.stream_window,
         connection_window: established.connection_window,
         buffer_bytes: established.buffer_bytes,
@@ -1078,20 +1141,18 @@ async fn send_handshake_error(framed: &mut FramedStream, error: &Error) {
     }
 }
 
-async fn read_frame(read: &mut FramedRead, open: &mut SessionOpen) -> CoreResult<Frame> {
-    let max = open
-        .max_frame()
-        .saturating_add(srcp_core::crypto::AEAD_OVERHEAD as u32);
-    let frame = read
-        .read_frame(max)
-        .await
-        .map_err(|_| Error::Malformed("读帧失败"))?;
+async fn read_frame(read: &mut FramedRead, open: &mut SessionRead) -> CoreResult<Frame> {
+    let max = open.wire_max_payload();
+    let frame = read.read_frame(max).await.map_err(|error| {
+        eprintln!("读帧 I/O 失败：{error}");
+        Error::Malformed("读帧失败")
+    })?;
     open.open_frame(&frame)
 }
 
 async fn write_outbound(
     write: &mut FramedWrite,
-    seal: &mut SessionSeal,
+    seal: &mut SessionWrite,
     outbound: Outbound,
 ) -> bool {
     match outbound {
@@ -1113,7 +1174,7 @@ async fn write_outbound(
 
 async fn writer_task(
     mut write: FramedWrite,
-    mut seal: SessionSeal,
+    mut seal: SessionWrite,
     mut rx: mpsc::Receiver<Outbound>,
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -1151,7 +1212,7 @@ async fn writer_task(
 async fn handle_control(
     app: Arc<App>,
     mut read: FramedRead,
-    mut open: SessionOpen,
+    mut open: SessionRead,
     tx: mpsc::Sender<Outbound>,
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -1162,6 +1223,7 @@ async fn handle_control(
     local: SocketAddr,
     _max_frame: u32,
     buffer_bytes: u32,
+    transport: Transport,
 ) -> Result<()> {
     let mut session: Option<Arc<Session>> = None;
     let mut registered: HashSet<(String, String)> = HashSet::new();
@@ -1206,6 +1268,7 @@ async fn handle_control(
                             &mut registered,
                             &register,
                             buffer_bytes,
+                            transport,
                         );
                         if let Ok(frame) = ack.to_frame()
                             && tx.send(Outbound::Frame {
@@ -1289,6 +1352,7 @@ fn register_batch(
     registered: &mut HashSet<(String, String)>,
     register: &Register,
     buffer_bytes: u32,
+    transport: Transport,
 ) -> RegisterAck {
     if let Some(existing) = session.as_ref()
         && existing.closed.load(Ordering::Relaxed)
@@ -1355,12 +1419,13 @@ fn register_batch(
         *session = Some(app.create_session(&token.client_id, buffer_bytes));
     }
 
+    let max_data_connections = if transport == Transport::Quic {
+        app.config.max_data_connections_per_client.min(16)
+    } else {
+        app.config.max_data_connections_per_client
+    };
     let (session_id, attach_token, max_data_connections) = match session {
-        Some(session) => (
-            session.id,
-            session.attach_token,
-            app.config.max_data_connections_per_client,
-        ),
+        Some(session) => (session.id, session.attach_token, max_data_connections),
         None => (0, [0u8; 16], 0),
     };
 
@@ -1404,7 +1469,7 @@ fn send_connection_goaway(connection: &DataConnection, code: GoAwayCode, reason:
 async fn handle_data(
     app: Arc<App>,
     mut read: FramedRead,
-    mut open: SessionOpen,
+    mut open: SessionRead,
     tx: mpsc::Sender<Outbound>,
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -1511,7 +1576,7 @@ async fn handle_data(
 async fn data_loop(
     connection: &Arc<DataConnection>,
     read: &mut FramedRead,
-    open: &mut SessionOpen,
+    open: &mut SessionRead,
 ) -> CoreResult<()> {
     let mut ping = interval(CONTROL_PING);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2360,7 +2425,7 @@ async fn run_tunnel_listener(
 ) {
     let local = listener.local_addr().ok();
     loop {
-        match srcp_transport::accept(&listener).await {
+        match listener.accept().await {
             Ok((mut stream, peer)) => {
                 let Some(session) = app.session_for_client(&tunnel.client_id) else {
                     drop(stream);

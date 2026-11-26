@@ -18,13 +18,13 @@ use srcp_core::handshake::{
     ClientConfig, ClientEstablished, ClientHandshake, MAX_HANDSHAKE_PAYLOAD,
 };
 use srcp_core::session::{
-    Attach, Open, OpenAck, Ping, Register, RegisterAck, RegisterEntry, SessionCipher, SessionOpen,
-    SessionSeal,
+    Attach, Open, OpenAck, Ping, Register, RegisterAck, RegisterEntry, SessionCodec, SessionRead,
+    SessionWrite,
 };
 use srcp_core::udp::{DatagramReassembler, MAX_REASSEMBLY_BYTES, ReassemblyBudget, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
-use srcp_transport::{FramedRead, FramedStream, FramedWrite};
+use srcp_transport::{FramedRead, FramedStream, FramedWrite, QuicClientOptions, connect_quic};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
@@ -147,21 +147,56 @@ impl ReconnectBackoff {
 
 async fn connect_handshake(
     config: &Config,
-) -> Result<(ClientEstablished, SessionCipher, FramedRead, FramedWrite)> {
-    let stream = timeout(Duration::from_secs(10), TcpStream::connect(config.server))
-        .await
-        .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
-        .with_context(|| format!("连接服务端 {} 失败", config.server))?;
+) -> Result<(ClientEstablished, SessionCodec, FramedRead, FramedWrite)> {
+    let timeout_duration = Duration::from_secs(10);
+    let stream = match config.transport {
+        Transport::Tcp => timeout(timeout_duration, srcp_transport::connect(config.server))
+            .await
+            .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
+            .with_context(|| format!("连接服务端 {} 失败", config.server))?,
+        Transport::Quic => {
+            let pins = config
+                .public_keys
+                .iter()
+                .map(|key| {
+                    let digest = ring::digest::digest(&ring::digest::SHA256, key.spki());
+                    let mut pin = [0u8; 32];
+                    pin.copy_from_slice(digest.as_ref());
+                    pin
+                })
+                .collect();
+            let options = QuicClientOptions {
+                server_name: config.server_name.clone(),
+                pins,
+                insecure: config.insecure,
+            };
+            let stream = timeout(timeout_duration, connect_quic(config.server, options))
+                .await
+                .map_err(|_| anyhow::anyhow!("QUIC 连接服务端 {} 超时", config.server))?
+                .with_context(|| format!("QUIC 连接服务端 {} 失败", config.server))?;
+            srcp_transport::Stream::quic(stream)
+        }
+        Transport::Kcp => anyhow::bail!("client.transport=kcp 属于 P4，尚未实现"),
+    };
+    let quic_info = stream.quic_info().cloned();
     let mut framed = FramedStream::new(stream);
-    let (established, cipher) = client_handshake(&mut framed, config).await?;
+    let (established, codec) = client_handshake(&mut framed, config).await?;
+    if let Some(info) = quic_info {
+        println!(
+            "QUIC 已连接 {}，SNI={}，ALPN={}",
+            config.server,
+            config.server_name,
+            info.alpn.as_deref().unwrap_or("<none>")
+        );
+    }
     let (read, write) = framed.into_split();
-    Ok((established, cipher, read, write))
+    Ok((established, codec, read, write))
 }
 
 async fn client_handshake(
     framed: &mut FramedStream,
     config: &Config,
-) -> Result<(ClientEstablished, SessionCipher)> {
+) -> Result<(ClientEstablished, SessionCodec)> {
     let mut caps = Caps::NONE;
     if config.zstd {
         caps = Caps::from_bits(caps::ZSTD);
@@ -169,7 +204,7 @@ async fn client_handshake(
     let mut handshake = ClientHandshake::new(ClientConfig {
         public_key: config.public_key,
         token: config.token.clone(),
-        transport: Transport::Tcp,
+        transport: config.transport,
         caps,
         required_caps: Caps::NONE,
         suites: vec![AeadAlgorithm::preferred(), other_suite()],
@@ -187,18 +222,14 @@ async fn client_handshake(
     write_handshake(framed, &auth).await?;
     let auth_ack = read_handshake(framed).await?;
     let mut established = handshake.on_auth_ack(&auth_ack)?;
-    let keys = established
-        .session_keys
-        .take()
-        .ok_or_else(|| anyhow::anyhow!("TCP 握手未产生会话密钥"))?;
-    let cipher = SessionCipher::new(
-        keys,
-        true,
-        established.suite,
-        established.max_frame,
-        established.caps.has_zstd(),
-    )?;
-    Ok((established, cipher))
+    let zstd = established.caps.has_zstd();
+    let codec = match established.session_keys.take() {
+        Some(keys) => {
+            SessionCodec::sealed(keys, true, established.suite, established.max_frame, zstd)?
+        }
+        None => SessionCodec::plain(established.max_frame, zstd)?,
+    };
+    Ok((established, codec))
 }
 
 fn other_suite() -> AeadAlgorithm {
@@ -225,14 +256,12 @@ async fn write_handshake(framed: &mut FramedStream, frame: &Frame) -> CoreResult
         .map_err(|_| Error::Malformed("握手 I/O 失败"))
 }
 
-async fn read_frame(read: &mut FramedRead, open: &mut SessionOpen) -> CoreResult<Frame> {
-    let max = open
-        .max_frame()
-        .saturating_add(srcp_core::crypto::AEAD_OVERHEAD as u32);
-    let frame = read
-        .read_frame(max)
-        .await
-        .map_err(|_| Error::Malformed("读帧失败"))?;
+async fn read_frame(read: &mut FramedRead, open: &mut SessionRead) -> CoreResult<Frame> {
+    let max = open.wire_max_payload();
+    let frame = read.read_frame(max).await.map_err(|error| {
+        eprintln!("读帧 I/O 失败：{error}");
+        Error::Malformed("读帧失败")
+    })?;
     open.open_frame(&frame)
 }
 
@@ -350,7 +379,7 @@ impl Connection {
 
 async fn write_message(
     write: &mut FramedWrite,
-    seal: &mut SessionSeal,
+    seal: &mut SessionWrite,
     message: WriterMessage,
 ) -> bool {
     match message {
@@ -374,7 +403,7 @@ async fn write_message(
 
 async fn writer_task(
     mut write: FramedWrite,
-    mut seal: SessionSeal,
+    mut seal: SessionWrite,
     mut rx: mpsc::Receiver<WriterMessage>,
     connection: Arc<Connection>,
 ) {
@@ -413,7 +442,7 @@ async fn serve_inner(
     config: Arc<Config>,
     shutdown: Arc<Notify>,
     mut control_read: FramedRead,
-    mut control_open: SessionOpen,
+    mut control_open: SessionRead,
     control: Arc<Connection>,
     buffer_bytes: u32,
     registered: Arc<AtomicBool>,
@@ -708,7 +737,7 @@ async fn run_data_connection(
 
 async fn register_all(
     read: &mut FramedRead,
-    open: &mut SessionOpen,
+    open: &mut SessionRead,
     connection: &Arc<Connection>,
     entries: Vec<RegisterEntry>,
     max_frame: u32,
@@ -800,7 +829,7 @@ fn build_batches(entries: Vec<RegisterEntry>, max_frame: u32) -> Result<Vec<Regi
 
 async fn control_loop(
     mut read: FramedRead,
-    mut open: SessionOpen,
+    mut open: SessionRead,
     connection: Arc<Connection>,
     shutdown: Arc<Notify>,
 ) -> Result<()> {
@@ -1182,7 +1211,7 @@ async fn data_loop(
     config: Arc<Config>,
     connection: Arc<Connection>,
     read: FramedRead,
-    open: SessionOpen,
+    open: SessionRead,
     shutdown: Arc<Notify>,
     stream_window: u32,
     connection_window: u32,
@@ -1240,7 +1269,7 @@ async fn data_loop_inner(
     connection: Arc<Connection>,
     data: Arc<DataConnection>,
     mut read: FramedRead,
-    mut open: SessionOpen,
+    mut open: SessionRead,
     shutdown: Arc<Notify>,
 ) -> Result<DataExit> {
     let exit;

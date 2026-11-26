@@ -1,6 +1,6 @@
 //! 客户端 TOML 配置加载与校验。
 //!
-//! P1 支持固定 `N` / `auto` 数据连接池与 TCP 目标。
+//! P3 支持固定 `N` / `auto` 数据连接池、TCP/UDP 目标与 QUIC 传输。
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -12,6 +12,7 @@ use base64::Engine as _;
 use serde::Deserialize;
 use srcp_core::crypto::{PublicKey, TokenSecret};
 use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREAM_WINDOW};
+use srcp_core::frame::Transport;
 use srcp_core::session::validate_identifier;
 use srcp_core::wire::Proto;
 use srcp_proxy::ProxyProtocol;
@@ -22,9 +23,22 @@ struct RawConfig {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawPublicKeys {
+    One(PathBuf),
+    Many(Vec<PathBuf>),
+}
+
+#[derive(Debug, Deserialize)]
 struct RawClient {
     server: String,
-    server_public_key: PathBuf,
+    #[serde(default = "default_transport")]
+    transport: String,
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default)]
+    insecure: bool,
+    server_public_key: RawPublicKeys,
     token: String,
     #[serde(default)]
     data_connections: Option<toml::Value>,
@@ -102,6 +116,10 @@ fn default_scale_down_idle_secs() -> u64 {
 
 fn default_scale_cooldown_secs() -> u64 {
     10
+}
+
+fn default_transport() -> String {
+    "tcp".to_owned()
 }
 
 fn default_max_frame() -> u32 {
@@ -212,8 +230,16 @@ pub struct PoolConfig {
 pub struct Config {
     /// 服务端控制地址。
     pub server: SocketAddr,
-    /// 服务端身份公钥。
+    /// 控制/数据连接使用的传输。
+    pub transport: Transport,
+    /// QUIC SNI；TCP 忽略。
+    pub server_name: String,
+    /// QUIC 开发模式：跳过 pin 与有效期校验。
+    pub insecure: bool,
+    /// 服务端身份公钥；多把时第一把用于握手身份。
     pub public_key: PublicKey,
+    /// 允许的服务端公钥集合（轮换用）。
+    pub public_keys: Vec<PublicKey>,
     /// 客户端 token。
     pub token: TokenSecret,
     /// 隧道。
@@ -238,7 +264,11 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("server", &self.server)
+            .field("transport", &self.transport)
+            .field("server_name", &self.server_name)
+            .field("insecure", &self.insecure)
             .field("public_key", &self.public_key)
+            .field("public_key_count", &self.public_keys.len())
             .field("token", &self.token)
             .field("tunnels", &self.tunnels)
             .field("data_connections", &self.data_connections)
@@ -265,11 +295,45 @@ impl Config {
             .parse()
             .with_context(|| format!("client.server 不是有效地址：{}", raw.server))?;
 
-        let key_path = resolve(base, &raw.server_public_key);
-        let key_bytes = std::fs::read(&key_path)
-            .with_context(|| format!("读取服务端公钥 {} 失败", key_path.display()))?;
-        let public_key = PublicKey::from_bytes(&key_bytes)
-            .with_context(|| format!("解析服务端公钥 {} 失败", key_path.display()))?;
+        let transport = match raw.transport.as_str() {
+            "tcp" => Transport::Tcp,
+            "quic" => Transport::Quic,
+            "kcp" => bail!("client.transport=kcp 属于 P4，当前只支持 tcp / quic"),
+            other => bail!("client.transport={other} 非法（tcp / quic）"),
+        };
+        if raw.insecure && transport != Transport::Quic {
+            bail!("client.insecure 只对 transport=quic 生效");
+        }
+        if raw.insecure {
+            eprintln!("警告：client.insecure = true，已跳过 QUIC 的 SPKI pin 与有效期校验");
+        }
+
+        let key_paths = match raw.server_public_key {
+            RawPublicKeys::One(path) => vec![path],
+            RawPublicKeys::Many(paths) => paths,
+        };
+        if key_paths.is_empty() {
+            bail!("client.server_public_key 至少需要一把公钥");
+        }
+        let mut public_keys = Vec::with_capacity(key_paths.len());
+        for path in key_paths {
+            let key_path = resolve(base, &path);
+            let key_bytes = std::fs::read(&key_path)
+                .with_context(|| format!("读取服务端公钥 {} 失败", key_path.display()))?;
+            let public_key = PublicKey::from_bytes(&key_bytes)
+                .with_context(|| format!("解析服务端公钥 {} 失败", key_path.display()))?;
+            if public_keys.contains(&public_key) {
+                bail!(
+                    "client.server_public_key 含重复公钥：{}",
+                    key_path.display()
+                );
+            }
+            public_keys.push(public_key);
+        }
+        let public_key = public_keys[0];
+        let server_name = raw
+            .server_name
+            .unwrap_or_else(|| format!("{}.srcp", public_key.key_id_hex()));
 
         let token = TokenSecret::new(decode_secret(&raw.token)?)?;
 
@@ -320,7 +384,7 @@ impl Config {
             });
         }
 
-        let data_connections = match raw.data_connections {
+        let mut data_connections = match raw.data_connections {
             None => DataConnections::Fixed(1),
             Some(toml::Value::Integer(value)) if (1i64..=64).contains(&value) => {
                 DataConnections::Fixed(value as u16)
@@ -339,6 +403,25 @@ impl Config {
             bail!("client.pool.scale_down_streams 必须小于 scale_up_streams");
         }
 
+        // ADR-0016：QUIC 下每条数据连接 = 1 条 QUIC 连接 + 1 次 TLS 握手，
+        // 池上限截断到 16。
+        let mut pool_min = raw.pool.min;
+        let mut pool_max = raw.pool.max;
+        if transport == Transport::Quic {
+            const QUIC_POOL_CAP: u16 = 16;
+            if let DataConnections::Fixed(count) = data_connections
+                && count > QUIC_POOL_CAP
+            {
+                eprintln!("QUIC 下 data_connections={count} 超过上限，截断到 {QUIC_POOL_CAP}");
+                data_connections = DataConnections::Fixed(QUIC_POOL_CAP);
+            }
+            if pool_max > QUIC_POOL_CAP {
+                eprintln!("QUIC 下 pool.max={pool_max} 超过上限，截断到 {QUIC_POOL_CAP}");
+                pool_max = QUIC_POOL_CAP;
+            }
+            pool_min = pool_min.min(pool_max);
+        }
+
         if !(1024..=64 * 1024).contains(&raw.max_frame) {
             bail!("client.max_frame 必须在 1 KiB–64 KiB");
         }
@@ -352,13 +435,17 @@ impl Config {
 
         Ok(Self {
             server,
+            transport,
+            server_name,
+            insecure: raw.insecure,
             public_key,
+            public_keys,
             token,
             tunnels,
             data_connections,
             pool: PoolConfig {
-                min: raw.pool.min,
-                max: raw.pool.max,
+                min: pool_min,
+                max: pool_max,
                 scale_up_streams: raw.pool.scale_up_streams,
                 scale_up_queue_bytes: raw.pool.scale_up_queue_bytes,
                 scale_down_streams: raw.pool.scale_down_streams,

@@ -1,26 +1,24 @@
-//! Tokio TCP 上的帧读写。
+//! 帧读写：在任意后端流（TCP 或 QUIC）上按 `srcp-core` 的帧格式收发。
 //!
-//! 帧边界由 `srcp-core` 的 [`FrameDecoder`] 处理；本模块只负责搬运字节。
+//! 帧边界由 [`FrameDecoder`] 处理；本模块只负责搬运字节。
 //! 握手完成后可 `into_split`，把读缓冲一并交给读半端，避免首帧被吞掉。
 
 use std::io;
 
+use super::net::{ReadHalf, Stream, WriteHalf};
 use srcp_core::frame::{Frame, FrameDecoder};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 const READ_CHUNK: usize = 16 * 1024;
 
 /// 未拆分的帧流，适合握手阶段。
 pub struct FramedStream {
-    stream: TcpStream,
+    stream: Stream,
     decoder: FrameDecoder,
 }
 
 impl FramedStream {
-    /// 包装一条已建立的 TCP 连接。
-    pub fn new(stream: TcpStream) -> Self {
+    /// 包装一条已建立的连接（TCP 或 QUIC）。
+    pub fn new(stream: Stream) -> Self {
         Self {
             stream,
             decoder: FrameDecoder::new(),
@@ -50,14 +48,14 @@ impl FramedStream {
     }
 
     /// 取回底层流。
-    pub fn into_inner(self) -> TcpStream {
+    pub fn into_inner(self) -> Stream {
         self.stream
     }
 }
 
 /// 帧读半端。
 pub struct FramedRead {
-    reader: OwnedReadHalf,
+    reader: ReadHalf,
     decoder: FrameDecoder,
 }
 
@@ -70,7 +68,7 @@ impl FramedRead {
 
 /// 帧写半端。
 pub struct FramedWrite {
-    writer: OwnedWriteHalf,
+    writer: WriteHalf,
 }
 
 impl FramedWrite {
@@ -96,7 +94,7 @@ async fn read_frame_impl<R>(
     max_payload: u32,
 ) -> io::Result<Frame>
 where
-    R: AsyncRead + Unpin,
+    R: FrameSource,
 {
     let mut chunk = [0u8; READ_CHUNK];
     loop {
@@ -107,7 +105,7 @@ where
             return Ok(frame);
         }
 
-        let read = reader.read(&mut chunk).await?;
+        let read = reader.read_chunk(&mut chunk).await?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -120,10 +118,52 @@ where
 
 async fn write_frame_impl<W>(writer: &mut W, frame: &Frame) -> io::Result<()>
 where
-    W: AsyncWrite + Unpin,
+    W: FrameSink,
 {
     let header = frame.header().to_bytes();
-    writer.write_all(&header).await?;
-    writer.write_all(frame.payload()).await?;
+    writer.write_chunk(&header).await?;
+    writer.write_chunk(frame.payload()).await?;
     Ok(())
+}
+
+/// 帧读取所需的字节来源。
+pub trait FrameSource {
+    /// 读取一段字节；返回 0 表示对端关闭。
+    fn read_chunk<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> impl Future<Output = io::Result<usize>> + Send + 'a;
+}
+
+/// 帧写入所需的字节去向。
+pub trait FrameSink {
+    /// 写入一段字节。
+    fn write_chunk<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> impl Future<Output = io::Result<()>> + Send + 'a;
+}
+
+impl FrameSource for Stream {
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf).await
+    }
+}
+
+impl FrameSink for Stream {
+    async fn write_chunk(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.write_all(buf).await
+    }
+}
+
+impl FrameSource for ReadHalf {
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read(buf).await
+    }
+}
+
+impl FrameSink for WriteHalf {
+    async fn write_chunk(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.write_all(buf).await
+    }
 }

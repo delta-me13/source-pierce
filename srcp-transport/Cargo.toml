@@ -15,8 +15,8 @@ default = ["tcp"]
 tcp = []
 # KCP 传输（P4 起接入）
 # kcp = []
-# QUIC 传输（P3 起接入）
-# quic = []
+# QUIC 传输（P3 起接入，仅 Tokio）
+quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
 
 # 后端互斥：同一构建只能启用一个
 tokio-backend = ["dep:tokio", "dep:srcp-core"]
@@ -27,3 +27,13 @@ srcp-core = { workspace = true, optional = true }
 
 tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util"] }
 compio = { workspace = true, optional = true, features = ["runtime", "net"] }
+
+quinn = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+x509-cert = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
