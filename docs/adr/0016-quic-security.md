@@ -100,3 +100,17 @@ ADR-005 把 QUIC 定为双运行时支持最完整的传输，ADR-008 写“QUIC
 - **公开 CA 证书 + 域名**：运维门槛高（域名、ACME、续期），与自托管定位不符；作为可选部署方式保留，不作为默认。
 - **TLS 上强制应用层 AEAD**：安全上更保守，但 CPU 翻倍且无实际威胁模型支撑；否决为默认，保留开关。
 - **B：一条 QUIC 连接承载 `N` 条双向流，每条流作为一条数据连接**：省 TLS 握手、利用 QUIC 原生多流，适合大量连接与频繁扩缩；但连接级故障/拥塞影响全部流，且要重定义 `Attach`/`Ping`/`GoAway`/`stream_id` 作用域。v1 不采用，作为 v2 候选保留。
+
+## P3 实现记录（2026-11-27）
+
+P3 已按上述参数落地，以下记录实现时的具体选择与已知偏差：
+
+1. **依赖**：`quinn 0.11.12` + `rustls 0.23.46`（ring）；证书生成用 `rcgen 0.14.10`（只进 `srcp-server`），客户端解析证书用 `x509-cert 0.3.1`（只进 `srcp-transport`）。`quinn` 关闭 `platform-verifier` 与 `bloom`。
+2. **流映射**：客户端 `connect` 后立刻 `open_bi`，第一帧（`Hello`）同时充当该流的首个 STREAM 帧；服务端 `accept` 在 TLS 完成后等首条双向流（10 s 超时），再交给应用层握手。首条流之后若再出现双向流，后台守卫任务以应用错误码 2 关闭整条连接；单向流由 `max_concurrent_uni_streams=0` 阻断。
+3. **证书**：启动期为每个 `listen_quic` identity 生成自签证书（10 年、`notBefore` 提前 1 天）。`srcp-server cert gen --config <toml> --identity <alias> --out <pem>` 导出 PEM 并打印 SNI 与 pin；私钥不导出。`identity.cert` 可选：配置后从该 PEM 读取外部证书，私钥仍用 identity 私钥，启动时由 rustls 校验二者匹配（SPKI 不一致会启动失败）；为空时自签。
+4. **客户端公钥集合**：`server_public_key` 支持单个路径或数组；第一把用于 `Hello.key_id` 与默认 SNI，所有公钥都作为允许的 pin。这样轮换时可以先分发新公钥，再切服务端。
+5. **失败限速**：QUIC TLS/ALPN/pin/首流失败通过 `QuicListener::accept_with` 回调把对端 IP 交给服务端 `Limiter`，与 TCP 的 10 次/IP → 30 s 共用计数；应用层握手与 `Attach` 失败沿用原有路径。
+6. **池上限**：服务端在 QUIC 控制连接返回的 `RegisterAck.max_data_connections` 截断到 16；客户端在 `transport=quic` 时同时截断 `data_connections` 与 `pool.max` 到 16，并告警。
+7. **日志**：服务端输出 `QUIC 证书 identity=… SNI=… pin=…`、`QUIC 控制监听 …`、每条连接 `QUIC 连接 <peer> 已认证：identity=… SNI=… ALPN=…`；客户端输出配置的 SNI 与 ALPN。**偏差**：`quinn 0.11` 未暴露 QUIC 版本与 session resumption 命中状态，因此这两项不写日志；TLS 会话缓存由 rustls 默认内存存储启用。
+8. **0-RTT**：客户端从不调用 `into_0rtt()`，即 0-RTT 关闭；保持 1-RTT。keep-alive 关闭，靠应用层 `Ping`。
+9. **验证**：`srcp-transport` 单元测试覆盖 QUIC 双向流、错误 pin、`insecure` 跳过 pin、共享端口 SNI 选证书与未知 SNI；`tests/e2e.sh` 覆盖 QUIC 控制 + 2 数据连接、TCP 4 MiB、UDP 1/1000/60000 B、出口 PP v2、服务端重启重连，以及两个 identity 共享 QUIC 端口。

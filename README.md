@@ -2,19 +2,20 @@
 
 内网穿透工具：公网入口 + 内网客户端，支持 TCP / UDP 隧道、连接池与 PROXY protocol。
 
-> **状态：P2 可用（Tokio + TCP）。** 身份签名、token 认证、临时 X25519、
+> **状态：P3 可用（Tokio + TCP/QUIC）。** 身份签名、token 认证、临时 X25519、
 > 应用层 AEAD、zstd、控制连接注册、`N/auto` 数据连接池、三层握手容量、
 > TCP 出口 PROXY protocol v1/v2、UDP 转发（分片/映射/队列/限额）、
 > UDP 出口 PP v2、TCP/UDP 入口 PP（`trusted_proxies` 强制）、接收窗口/本地准入、
-> 控制/数据连接退避与失败限速已打通。KCP/QUIC 仍按路线后置。使用说明见
-> [P2 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
+> 控制/数据连接退避与失败限速已打通。QUIC 支持自签证书 + SPKI pin、ALPN
+> `srcp/1`、一连接一双向流与池上限 16；KCP 仍按路线后置（P4）。使用说明见
+> [P3 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
 
 ## 结构
 
 | Crate | 职责 | 运行时 |
 |---|---|---|
 | `srcp-core` | 握手、帧编解码、AEAD、流控（sans-IO，不做 I/O） | 无 |
-| `srcp-transport` | 后端选择、TCP/KCP/QUIC 连接与 driver | Tokio **或** Compio |
+| `srcp-transport` | 后端选择、TCP/QUIC 连接与 driver（KCP 预留） | Tokio **或** Compio |
 | `srcp-proxy` | PROXY protocol v1/v2 解析与构造 | 无 |
 | `srcp-server` | 公网入口、隧道注册、连接池 | 择一 |
 | `srcp-client` | 内网侧连接池与转发 | 择一 |
@@ -36,7 +37,7 @@ cargo build -p srcp-server -p srcp-client
 ./target/debug/srcp-client --config client.toml
 ```
 
-完整的配置字段、端口绑定规则与验证方式见 [P2 使用说明](docs/p0-usage.md)。
+完整的配置字段、端口绑定规则与验证方式见 [P3 使用说明](docs/p0-usage.md)。
 
 默认使用 Tokio 后端：
 
@@ -79,7 +80,7 @@ TCP/KCP 的会话密钥来自每连接临时 X25519，token 与固定身份私�
 
 ## 文档
 
-- [P2 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
+- [P3 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
 - [ADR 索引](docs/adr/README.md) — 已冻结的架构决策与状态
 - [线格式 v1](docs/protocol/wire-v1.md) — 帧头、握手、流控与 UDP
 - [架构评审 2026-11-19](docs/architecture/review-2026-11-19.md) — 缺口清单

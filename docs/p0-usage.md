@@ -1,12 +1,13 @@
-# P2 使用说明（Tokio + TCP）
+# P3 使用说明（Tokio + TCP/QUIC）
 
-- 状态：P2 可用，2026-11-24
-- 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD、zstd、
+- 状态：P3 可用，2026-11-27
+- 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD（TCP）、zstd、
   控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol、
   UDP 转发（分片/映射/队列/限额/空闲回收）、UDP 出口 PP v2、
   TCP/UDP 入口 PP（`trusted_proxies` 强制）、接收窗口与本地准入执行、
-  控制/数据连接重连退避、握手/Attach 失败限速、流空闲超时
-- 未包含：QUIC/KCP、Compio 运行时、控制面高可用、指标/管理面
+  控制/数据连接重连退避、握手/Attach 失败限速、流空闲超时、
+  **QUIC 传输（自签证书 + SPKI pin、ALPN `srcp/1`、一连接一双向流、池上限 16）**
+- 未包含：KCP（P4）、Compio 运行时（P5/P6）、控制面高可用、指标/管理面
 
 > 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P2 更新。
 
@@ -15,10 +16,10 @@
 ```bash
 cargo build -p srcp-server -p srcp-client
 cargo test --workspace
-bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/UDP echo、出口/入口 PP、限额与重连
+bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/QUIC 传输、UDP echo、出口/入口 PP、限额与重连
 ```
 
-默认启用 Tokio 后端。Compio 构建目前只保留骨架，P2 运行时会明确提示暂不支持。
+默认启用 Tokio 后端。Compio 构建目前只保留骨架，P3 运行时会明确提示暂不支持。
 
 ## 2. 生成身份密钥与 token
 
@@ -29,7 +30,7 @@ bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/UDP echo、出口/入�
 
 `keygen` 会同时写出：
 
-- `keys/server-k1.key`：PKCS#8 PEM 私钥，只用于握手签名（P3 起也用于 QUIC 证书）；
+- `keys/server-k1.key`：PKCS#8 PEM 私钥，用于握手签名与 QUIC 自签证书；
 - `keys/server-k1.pub`：SPKI PEM 公钥，交给客户端；
 - 终端打印 `key_id`（`SHA-256(SPKI)[0..16]` 的十六进制）。
 
@@ -49,6 +50,8 @@ max_client_buffer_bytes = 33554432 # 1 MiB–1 GiB
 id = "k1"
 key = "keys/server-k1.key"
 listen_tcp = "0.0.0.0:7000"        # 控制 + 数据连接共用入口
+# listen_quic = "0.0.0.0:7000"     # 可选：同一 identity 同时开 QUIC（TCP/UDP 端口可复用数字）
+# cert = "certs/server-k1.pem"     # 可选：外部证书；为空时用私钥自签
 
 [[server.token]]
 secret = "base64:..."              # keygen token 的输出
@@ -89,16 +92,26 @@ max_data_connections_per_client = 16   # 1..=64
 - token 的 `identity` 必须引用存在的 identity 别名；
 - 隧道必须同时存在于 `[[server.tunnel]]` 与 token 的 `users[]` 中；
 - 多个 identity 可复用同一个 `listen_tcp`，按 `Hello.key_id` 选择身份；
+- 多个 identity 也可复用同一个 `listen_quic`，服务端按 SNI（`<key_id_hex>.srcp`）
+  选择证书；共享 QUIC 端口时客户端必须发送匹配的 SNI，单 identity 端口可省略；
+- `listen_tcp` 与 `listen_quic` 可以使用相同数字端口（TCP 与 UDP 不同层）；
+  KCP 与 QUIC 同为 UDP，P4 接入后会校验冲突；
+- `listen_kcp` 仍会直接报错（P4）；
 - 三层容量必须满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer`；
   最终生效值逐项取客户端/服务端的较小值；
-- 当前出现 `listen_kcp` / `listen_quic` 会直接报错；QUIC 参数已在 ADR-0016 定稿，P3 实现后启用。
+- QUIC 下服务端把 `max_data_connections_per_client` 截断到 16（ADR-0016）。
 
 ## 4. 客户端配置
 
 ```toml
 [client]
 server = "203.0.113.10:7000"
+transport = "quic"                # tcp（默认）| quic
 server_public_key = "keys/server-k1.pub"
+# 轮换时可写数组；第一把用于 Hello.key_id，其余只用于证书 pin
+# server_public_key = ["keys/server-k1.pub", "keys/server-k2.pub"]
+# server_name = "203.0.113.10"     # 可选；默认 <key_id_hex>.srcp
+# insecure = false                 # 仅开发：跳过 QUIC pin 与有效期校验
 token = "base64:..."
 data_connections = 4              # 1..=64，或 "auto"
 max_frame = 16384                 # 1 KiB–64 KiB，最终取双方较小值
@@ -132,7 +145,8 @@ udp_max_datagram = 65507
 ```
 
 - `data_connections` 会被服务端 `max_data_connections_per_client` 收敛；
-  超出时客户端告警并使用服务端上限。
+  超出时客户端告警并使用服务端上限。QUIC 下客户端自身也把固定值与 `pool.max`
+  截断到 16。
 - `proxy_protocol` 是**每隧道**配置，默认 `off`。TCP 支持 v1/v2；
   UDP 只允许 `off`/`v2`，`v1` + UDP 在配置加载阶段直接失败。
 - 开启 PP 后，TCP 在连接本地目标成功后、首条业务数据前写入一次 header；
@@ -144,6 +158,32 @@ udp_max_datagram = 65507
 - 客户端到目标方向按数据连接写队列背压，不额外做应用层丢包；服务端访客方向
   才使用 `udp_queue_depth`/`udp_queue_bytes` 的丢包队列。
 - 需要 UDP 的具体目的 IP 时，把 `bind` 配成具体地址；没有 `public_addr` 配置项。
+
+### QUIC 传输
+
+```bash
+# 可选：导出某个 identity 当前的自签证书（私钥不导出），并打印 SPKI pin
+./target/debug/srcp-server cert gen --config server.toml --identity k1 --out certs/k1.pem
+```
+
+- 服务端启动时为每个 `listen_quic` identity 用身份私钥自签 X.509v3 证书（10 年，
+  `notBefore` 提前 1 天）；每次重启证书序列号/签名会变，但 SPKI 不变，因此 pin 不变。
+  配置 `identity.cert = "..."` 可改用外部 PEM 证书；证书公钥必须与 identity 私钥匹配，
+  否则启动失败。
+- 客户端 `server_public_key` 必填；pin 是 `SHA-256(SPKI)` 全 32 字节。校验顺序：
+  TLS 握手 → SPKI pin → 有效期 → ALPN `srcp/1`；不校验证书链、SAN 或 hostname。
+- `server_name` 缺省为 `<key_id_hex>.srcp`；共享 QUIC 端口必须使用该默认名，
+  否则服务端找不到证书。
+- `insecure = true` 只跳过 pin 与有效期，仍会校验 ALPN 与应用层 `Hello/Auth`；
+  启动打印警告，仅用于开发。
+- 每条控制/数据连接各占一条 QUIC 连接 + 一条双向流；服务端拒绝第二条双向流或
+  任何单向流。UDP 仍走应用层 `Datagram` 帧，不使用 QUIC DATAGRAM。
+- 传输参数：`max_idle_timeout` 60 s、keep-alive 关闭、连接窗口 40 MiB、
+  流窗口 32 MiB、`initial_mtu` 1200、0-RTT 关闭、session resumption 开启。
+- QUIC 业务帧 `flags.bit1=0`（TLS 已加密）；zstd 仍可用。
+- 服务端日志输出 QUIC 连接的对端、identity、SNI 与 ALPN；TLS/首流失败与 TCP
+  共用每 IP 失败限速。quinn 0.11 未暴露“是否命中 session resumption”和
+  QUIC 版本，日志不输出这两项。
 
 ### 入口 PROXY protocol
 
@@ -194,7 +234,7 @@ curl -v http://203.0.113.10:2222/
 服务端启动时会先绑定全部 `[[server.tunnel]]` 端口；客户端注册前，公网连接会被
 立即丢弃。客户端注册后，服务端按“活跃流最少 + 轮询”把新流分配到池中的连接。
 
-## 6. P2 已实现的协议点
+## 6. P3 已实现的协议点
 
 - `Hello/HelloAck` 增加 `stream_window`、`connection_window`、`buffer_bytes`，
   逐项取 `min` 并校验 `max_frame ≤ stream ≤ connection ≤ buffer`；
@@ -221,12 +261,22 @@ curl -v http://203.0.113.10:2222/
 - 握手/Attach 失败按 IP 限速：10 次失败后临时封禁 30 s；全局 1024、单 IP 16 个
   并发半开握手槽；
 - TCP 流 300 s 无双向数据发送 `Close{RST, idle_timeout}`；
-- 数据连接与流日志带 `conn_id`/`stream_id`，便于池化后排障。
+- 数据连接与流日志带 `conn_id`/`stream_id`，便于池化后排障；
+- QUIC 控制/数据连接：每条连接独立 TLS 1.3 + 四帧握手，随后控制首帧 `Register`、
+  数据首帧 `Attach`；服务端只接受首条双向流；
+- QUIC 证书由 identity 私钥自签，客户端按 SPKI pin + 有效期校验，跳过
+  SAN/hostname；共享端口按 SNI 选证书；
+- QUIC 池与 TCP 共用 `auto` 扩缩策略，客户端与服务端都把上限收敛到 16；
+- TLS/ALPN/pin/首流失败计入与 TCP 相同的每 IP 失败限速；
+- QUIC 重启后客户端按退避重连控制连接并重建数据连接池（E2E 覆盖）。
 
-## 7. P2 明确限制
+## 7. P3 明确限制
 
-- QUIC/KCP 未实现；UDP 转发只覆盖被代理目标，不改变隧道传输本身；
-- 入口 PP 不支持同端口混合探测，也不支持 KCP/QUIC；
+- KCP 未实现（P4）；QUIC 目前只有 Tokio 后端，Compio 的 QUIC 属 P5；
+- 服务端进程被 kill 时不会发送 QUIC `CONNECTION_CLOSE`，客户端要等
+  `max_idle_timeout` 60 s 才把控制连接判死，因此 QUIC 重连明显慢于 TCP；
+  quinn 0.11 不暴露 session resumption 命中状态，日志无法记录；
+- 入口 PP 仍只服务于 TCP/UDP 公网入口，与隧道传输无关；同端口混合探测未实现；
 - UDP 不保证可靠：服务端队列满、映射超限、PP 解析失败都会丢整个数据报；
   客户端目标→隧道方向由数据连接写队列背压，突发时表现为内核丢包；
   隧道本身可靠有序，因此未丢包时数据报顺序不会反转；
@@ -250,6 +300,9 @@ curl -v http://203.0.113.10:2222/
 - 私钥与 token 文件必须限制权限、禁止进入日志；`Debug` 已对 secret 脱敏；
 - token 或身份私钥泄露都不能解密历史 TCP/KCP 流量（会话密钥来自临时 X25519），
   但 token 泄露可冒充客户端、私钥泄露可冒充服务端，需轮换/吊销；
+- QUIC 的认证不依赖证书链，只依赖客户端配置的 SPKI pin + 应用层 `sig_s`；
+  轮换 identity 私钥时，必须先给所有客户端分发新 `server_public_key`，再切服务端；
+  pin 配错会直接握手失败，`insecure` 只用于开发且会打印警告；
 - `HandshakeError` 不签名、不加密，仅用于诊断；客户端不得据此做安全判断或自动降级；
 - 入口 PP 只应在可信反代/LB 之后开启；`trusted_proxies` 为空会启动失败，
   不要把它当作可选装饰；
