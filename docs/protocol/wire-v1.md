@@ -31,6 +31,8 @@
 
 三种传输都跑同一套 `Hello/HelloAck/Auth/AuthAck` 握手，之后跑同一套帧。服务端身份私钥只用于 `sig_s` 与 QUIC 证书；客户端 token 只用于 `mac_c/mac_s2`；QUIC 已有 TLS 1.3 ECDHE，因此不发送应用层 ECDH 公钥、不派生应用层会话密钥。
 
+QUIC 传输参数（P3，ADR-0016）：ALPN 固定 `srcp/1`；每条 QUIC 连接由客户端先开一条双向流，控制连接首帧 `Register`、数据连接首帧 `Attach`，服务端只接受首条双向流；不使用 QUIC DATAGRAM，UDP 目标仍走 `Datagram` 帧；`max_idle_timeout` 60 s、`keep_alive` 关闭（应用层 `Ping` 保活）、传输窗口 32/40 MiB 不低于应用层窗口；0-RTT 关闭、session resumption 启用；证书自签 ECDSA P-256（identity 私钥），客户端按 SPKI 全 32 字节 pin + 有效期校验，跳过 SAN/hostname。
+
 ### 2.2 消息序列
 
 ```text
@@ -388,7 +390,7 @@ u16 error_code
 ## 7. 连接池
 
 - 控制连接：每客户端一条，只承载握手、`Register`、`Ping/Pong`、`GoAway`；第一帧必须是 `Register`。
-- 数据连接：`data_connections = N`（1..=64）或 `auto`；每条独立握手 + `Attach`，第一帧必须是 `Attach`。`attach_token` 是控制连接生命周期内的并发配额，不设独立 TTL；每条成功 `Attach` 占一个槽，连接关闭释放。
+- 数据连接：`data_connections = N`（1..=64）或 `auto`；每条独立握手 + `Attach`，第一帧必须是 `Attach`。QUIC 构建下 N 上限为 16（每条数据连接 = 1 条 QUIC 连接 + 1 次 TLS 握手，ADR-0016）。`attach_token` 是控制连接生命周期内的并发配额，不设独立 TTL；每条成功 `Attach` 占一个槽，连接关闭释放。
 - 路由键：`(client_id, user, name)`；`client_id` 来自 token，`key_id/identity` 不进入路由键（ADR-0019）。
 - QUIC：每条数据连接 = 一条独立 QUIC 连接 + 一条双向流；控制连接独立；`N` 条数据连接 = `N` 条 QUIC 连接 + 1 条控制连接（ADR-0016 方案 A）。
 - 控制连接收到 `Attach`/`Open`/`Data`/`Datagram` 为协议错误；数据连接收到 `Register` 同样为协议错误。

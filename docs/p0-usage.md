@@ -91,7 +91,7 @@ max_data_connections_per_client = 16   # 1..=64
 - 多个 identity 可复用同一个 `listen_tcp`，按 `Hello.key_id` 选择身份；
 - 三层容量必须满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer`；
   最终生效值逐项取客户端/服务端的较小值；
-- 当前出现 `listen_kcp` / `listen_quic` 会直接报错。
+- 当前出现 `listen_kcp` / `listen_quic` 会直接报错；QUIC 参数已在 ADR-0016 定稿，P3 实现后启用。
 
 ## 4. 客户端配置
 

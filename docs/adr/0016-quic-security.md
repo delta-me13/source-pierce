@@ -1,6 +1,6 @@
 # ADR-0016：QUIC 凭据、加密边界与流映射
 
-- 状态：提议（2026-11-21 更新：SPKI pin + 有效期、跳过 SAN/hostname；同协议不同 identity 可共端口；池 A、身份密钥/token、四帧握手已定；QUIC 参数待细化）
+- 状态：已接受（2026-11-21：SPKI pin + 有效期、跳过 SAN/hostname、同协议不同 identity 可共端口、池 A、身份密钥/token、四帧握手；2026-11-26 定稿 P3 实施参数：quinn 0.11 + rustls 0.23、身份私钥自签证书、传输参数与池上限）
 - 日期：2026-11-19（2026-11-21 修订）
 - 关联：ADR-0005、ADR-0008、ADR-0011、ADR-0019
 
@@ -39,6 +39,39 @@ ADR-005 把 QUIC 定为双运行时支持最完整的传输，ADR-008 写“QUIC
 7. **0-RTT 默认关闭**：重放风险与应用层幂等成本不匹配收益；v2 评估。
 8. **连接迁移允许**：QUIC 原生支持，但 `src_addr` 在 `Open` 时固定，迁移不改变已建流的真实 IP 记录；新流使用迁移后的地址。
 9. **依赖版本与构建边界**：`quinn` 与 `compio-quic` 均基于 `quinn-proto`，但版本线不同步（compio-quic 当前为 0.9.0-beta.1，compio 0.19 内部依赖 0.8.x）。两者分属**不同构建**（ADR-0017），不能在同一进程内共存，各自封装；在 CI 中锁定可编译的版本组合并加升级闸门。
+
+## P3 实施参数（2026-11-26 定稿）
+
+以下把“QUIC 参数待细化”落成可实现的具体值；P3 实现以此为准，改动需新开 ADR 或在此追加日期。
+
+1. **依赖与版本**：`quinn = "0.11.12"`（启用 `runtime-tokio`、`rustls-ring`；关闭 `platform-verifier`、`bloom`）、`rustls = "0.23"`。证书生成 `rcgen = "0.14"` 只用于 `cert gen` 与启动期自签，不进 `srcp-core`。全部版本写入 `Cargo.lock`；升级 QUIC 栈视为独立变更，必须重跑 QUIC E2E。
+2. **证书与私钥**：直接复用 identity 的 ECDSA P-256 私钥（PKCS#8），在内存里生成自签 X.509v3，签名算法 `ecdsa_secp256r1_sha256`，有效期 10 年，`notBefore` 提前 1 天抵消时钟偏差；SAN 可选、只服务 SNI 可读性，不参与校验。启动时按需生成，同一 identity 反复重启生成的证书不同，但 SPKI 不变，pin 不受影响。`srcp-server cert gen --identity <alias> --out <cert.pem>` 只导出证书供检查或给其他 QUIC 栈使用，私钥不导出。
+   - SPKI pin = `SHA-256(SPKI)` 全 32 字节；`key_id` 仍是同一哈希的前 16 字节，客户端可交叉校验。
+   - 轮换 = 更换 identity 私钥；客户端先分发新 `server_public_key`，再切服务端。
+3. **客户端校验顺序**：TLS 握手 → SPKI pin → 有效期 → ALPN。`server_public_key` 必填，支持单路径或数组；`server_name` 可选，缺省用 `<key_id_hex>.srcp`；`insecure = true` 仅开发模式，启动打印警告并同时跳过 pin 与有效期。
+4. **ALPN**：固定 `srcp/1`，与线协议主版本绑定。
+5. **流映射与首帧**：每条 QUIC 连接由客户端先开一条双向流，随后立刻跑应用层四帧握手；控制连接第一帧必须是 `Register`，数据连接第一帧必须是 `Attach`。服务端只接受第一条双向流；出现第二条双向流、任何单向流或非首帧乱序即协议错误并关闭整条连接。**不使用 QUIC DATAGRAM 扩展**：UDP 目标仍走 `Datagram` 帧，与 TCP/KCP 完全一致。
+6. **传输参数**：
+
+   | 参数 | 取值 | 理由 |
+   |---|---|---|
+   | `max_idle_timeout` | 60 s | 大于应用层 45 s 判死（UDP 15 s `Ping` × 3），避免传输先断而掩盖应用层诊断 |
+   | `keep_alive_interval` | 关闭 | 应用层 `Ping` 已保活，避免双份心跳 |
+   | `max_concurrent_bidi_streams` | 1（服务端下发） | 一条 QUIC 连接 = 一条数据连接 |
+   | `max_concurrent_uni_streams` | 0 | 不使用单向流 |
+   | `initial_max_data` / `send_window` | 40 MiB | 高于 `buffer_bytes` 上限 32 MiB，保证传输层不先于应用层成为瓶颈 |
+   | `initial_max_stream_data_{bidi_local,bidi_remote}` | 32 MiB | 单流承载整条数据连接 |
+   | QUIC DATAGRAM | 关闭 | 业务 UDP 走 `Datagram` 帧，保持三传输一致 |
+   | `initial_mtu` | 1200 | 保守默认，避免路径 MTU 问题 |
+   | 0-RTT / 连接迁移 | 关闭 / 允许 | 重放风险；迁移后新流用新地址（第 8 条） |
+   | TLS session resumption | 启用（内存缓存，1-RTT） | 摊薄池内重复握手；0-RTT 仍关闭 |
+
+   传输窗口必须 ≥ 协商后的应用层 `connection_window`：应用层三层窗口仍是内存与公平性的权威，QUIC 窗口只作为“不要卡住”的下限。
+
+7. **池与容量**：QUIC 下 `data_connections` 默认 `1..=8`、上限 16；每条数据连接 = 1 条 QUIC 连接 + 1 条双向流 + 1 次 TLS + 1 次应用层握手。`max_data_connections_per_client` 在 QUIC 构建内截断到 16。`auto` 扩缩策略、阈值与 TCP 共用。
+8. **失败与限速**：TLS/ALPN/pin/有效期失败、应用层握手失败、`Attach` 失败都计入与 TCP 相同的 `Limiter`（10 次/IP → 30 s）；`GoAway` 语义不变。对端 `application_close` 按错误码映射为 `Retired`/`Failed`：缩容类不重连，其余按槽位退避重建，不重试同一条连接。
+9. **日志**：QUIC 连接建立时输出 `conn_id`、`key_id`、SNI、ALPN、QUIC 版本与是否命中 session resumption；关闭时输出 close reason 与错误码。不新增指标面。
+10. **P3 范围**：完成 Tokio + QUIC 的控制连接、数据连接池、TCP 与 UDP 目标转发、出口 PP 注入；入口 PP 不变（公网入口仍是 TCP/UDP 监听，与隧道传输无关）。KCP 属 P4。
 
 ## 理由
 
