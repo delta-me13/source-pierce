@@ -283,12 +283,16 @@ async fn write_handshake(framed: &mut FramedStream, frame: &Frame) -> CoreResult
 
 async fn read_frame(read: &mut FramedRead, open: &mut SessionRead) -> CoreResult<Frame> {
     let max = open.wire_max_payload();
-    let frame = read.read_frame(max).await.map_err(|error| {
-        if error.kind() != std::io::ErrorKind::UnexpectedEof {
-            eprintln!("读帧 I/O 失败：{error}");
+    let frame = match read.read_frame(max).await {
+        Ok(frame) => frame,
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::PeerClosed);
         }
-        Error::Malformed("读帧失败")
-    })?;
+        Err(error) => {
+            eprintln!("读帧 I/O 失败：{error}");
+            return Err(Error::Malformed("读帧失败"));
+        }
+    };
     open.open_frame(&frame)
 }
 

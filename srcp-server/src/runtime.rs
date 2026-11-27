@@ -1153,12 +1153,16 @@ async fn send_handshake_error(framed: &mut FramedStream, error: &Error) {
 
 async fn read_frame(read: &mut FramedRead, open: &mut SessionRead) -> CoreResult<Frame> {
     let max = open.wire_max_payload();
-    let frame = read.read_frame(max).await.map_err(|error| {
-        if error.kind() != std::io::ErrorKind::UnexpectedEof {
-            eprintln!("读帧 I/O 失败：{error}");
+    let frame = match read.read_frame(max).await {
+        Ok(frame) => frame,
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::PeerClosed);
         }
-        Error::Malformed("读帧失败")
-    })?;
+        Err(error) => {
+            eprintln!("读帧 I/O 失败：{error}");
+            return Err(Error::Malformed("读帧失败"));
+        }
+    };
     open.open_frame(&frame)
 }
 
@@ -1258,6 +1262,7 @@ async fn handle_control(
             } => {
                 let frame = match frame {
                     Ok(frame) => frame,
+                    Err(Error::PeerClosed) => break,
                     Err(error) => {
                         eprintln!("控制连接 {peer} 读取失败：{error}");
                         break;

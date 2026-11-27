@@ -93,6 +93,10 @@ pub enum Error {
     #[error("线格式错误：{0}")]
     Malformed(&'static str),
 
+    /// 对端在帧边界前正常关闭连接。
+    #[error("对端已关闭连接")]
+    PeerClosed,
+
     /// 字符串超过字段上限。
     #[error("字符串长度 {len} 超过上限 {max}")]
     StringTooLong {
