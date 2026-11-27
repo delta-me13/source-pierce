@@ -176,6 +176,8 @@ fn quic_options(config: &Config) -> QuicClientOptions {
         server_name: config.server_name.clone(),
         pins,
         insecure: config.insecure,
+        stream_window: config.stream_window,
+        connection_window: config.connection_window,
     }
 }
 
@@ -204,8 +206,10 @@ async fn connect_handshake(
     let (established, codec) = client_handshake(&mut framed, config).await?;
     if let Some(info) = quic_info {
         println!(
-            "QUIC 已连接 {}，SNI={}，ALPN={}",
+            "QUIC 已连接 {}，conn_id={}，key_id={}，SNI={}，ALPN={}",
             config.server,
+            info.conn_id,
+            config.public_key.key_id_hex(),
             config.server_name,
             info.alpn.as_deref().unwrap_or("<none>")
         );
@@ -280,7 +284,9 @@ async fn write_handshake(framed: &mut FramedStream, frame: &Frame) -> CoreResult
 async fn read_frame(read: &mut FramedRead, open: &mut SessionRead) -> CoreResult<Frame> {
     let max = open.wire_max_payload();
     let frame = read.read_frame(max).await.map_err(|error| {
-        eprintln!("读帧 I/O 失败：{error}");
+        if error.kind() != std::io::ErrorKind::UnexpectedEof {
+            eprintln!("读帧 I/O 失败：{error}");
+        }
         Error::Malformed("读帧失败")
     })?;
     open.open_frame(&frame)

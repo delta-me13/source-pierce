@@ -42,6 +42,10 @@ const RETRY_THRESHOLD: usize = MAX_PENDING_ACCEPTS / 2;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// 证书有效期允许的时钟偏差。
 const CLOCK_SKEW_SECS: u64 = 300;
+/// QUIC 流接收窗口下限；应用层 `stream_window` 上限 4 MiB，32 MiB 足够。
+const MIN_QUIC_STREAM_WINDOW: u32 = 32 * 1024 * 1024;
+/// QUIC 连接接收/发送窗口下限；应用层 `connection_window` 上限 64 MiB。
+const MIN_QUIC_CONNECTION_WINDOW: u32 = 40 * 1024 * 1024;
 
 /// QUIC 服务端每个 identity 的证书。
 pub struct QuicIdentity {
@@ -57,6 +61,10 @@ pub struct QuicIdentity {
 pub struct QuicServerOptions {
     /// 同一监听地址上的 identity 证书；多于一个时要求客户端发送 SNI。
     pub identities: Vec<QuicIdentity>,
+    /// 应用层协商的每流窗口；传输接收窗口取其与 32 MiB 的较大值。
+    pub stream_window: u32,
+    /// 应用层协商的每连接窗口；传输接收/发送窗口取其与 40 MiB 的较大值。
+    pub connection_window: u32,
 }
 
 /// QUIC 客户端 TLS 配置。
@@ -67,11 +75,17 @@ pub struct QuicClientOptions {
     pub pins: Vec<[u8; 32]>,
     /// 跳过 pin 与有效期校验，仅开发模式。
     pub insecure: bool,
+    /// 应用层协商的每流窗口；传输接收窗口取其与 32 MiB 的较大值。
+    pub stream_window: u32,
+    /// 应用层协商的每连接窗口；传输接收/发送窗口取其与 40 MiB 的较大值。
+    pub connection_window: u32,
 }
 
 /// QUIC 连接元数据，仅用于日志。
 #[derive(Debug, Clone, Default)]
 pub struct QuicInfo {
+    /// quinn 的连接稳定 ID，用于日志关联。
+    pub conn_id: usize,
     /// 客户端发送的 SNI。
     pub server_name: Option<String>,
     /// 协商的 ALPN。
@@ -228,7 +242,12 @@ pub fn bind_quic_server_with_admission(
     on_failure: Arc<dyn Fn(SocketAddr) + Send + Sync>,
     admit: Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>,
 ) -> io::Result<QuicListener> {
-    if options.identities.is_empty() {
+    let QuicServerOptions {
+        identities,
+        stream_window,
+        connection_window,
+    } = options;
+    if identities.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "QUIC 至少需要一个 identity 证书",
@@ -238,7 +257,7 @@ pub fn bind_quic_server_with_admission(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut by_name = HashMap::new();
     let mut first: Option<Arc<CertifiedKey>> = None;
-    for identity in options.identities {
+    for identity in identities {
         let certified = CertifiedKey::from_der(
             vec![CertificateDer::from(identity.cert_der)],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der)),
@@ -270,7 +289,7 @@ pub fn bind_quic_server_with_admission(
     let crypto = QuicServerConfig::try_from(tls)
         .map_err(|error| io::Error::other(format!("QUIC 服务端配置失败：{error}")))?;
     let mut config = ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(transport_config());
+    config.transport_config(transport_config(stream_window, connection_window));
 
     let endpoint = Arc::new(Endpoint::server(config, address)?);
     let local = endpoint.local_addr()?;
@@ -371,7 +390,10 @@ impl QuicConnector {
         let crypto = QuicClientConfig::try_from(tls)
             .map_err(|error| io::Error::other(format!("QUIC 客户端配置失败：{error}")))?;
         let mut config = ClientConfig::new(Arc::new(crypto));
-        config.transport_config(transport_config());
+        config.transport_config(transport_config(
+            options.stream_window,
+            options.connection_window,
+        ));
         endpoint.set_default_client_config(config);
 
         Ok(Self {
@@ -423,7 +445,11 @@ pub async fn connect_quic(
     connector.connect(address).await
 }
 
-fn transport_config() -> Arc<TransportConfig> {
+fn transport_config(stream_window: u32, connection_window: u32) -> Arc<TransportConfig> {
+    // 传输窗口不能小于应用层窗口，否则应用层会先于传输层成为瓶颈；
+    // 同时保留 32/40 MiB 的下限，避免默认配置把传输窗口压得过小。
+    let stream_window = stream_window.max(MIN_QUIC_STREAM_WINDOW);
+    let connection_window = connection_window.max(MIN_QUIC_CONNECTION_WINDOW);
     let mut config = TransportConfig::default();
     config.max_idle_timeout(Some(
         quinn::IdleTimeout::try_from(Duration::from_secs(60)).expect("60 秒是合法空闲超时"),
@@ -431,9 +457,9 @@ fn transport_config() -> Arc<TransportConfig> {
     config.keep_alive_interval(None);
     config.max_concurrent_bidi_streams(1u32.into());
     config.max_concurrent_uni_streams(0u32.into());
-    config.stream_receive_window((32 * 1024 * 1024u32).into());
-    config.receive_window((40 * 1024 * 1024u32).into());
-    config.send_window(40 * 1024 * 1024);
+    config.stream_receive_window(stream_window.into());
+    config.receive_window(connection_window.into());
+    config.send_window(u64::from(connection_window));
     config.initial_mtu(1200);
     Arc::new(config)
 }
@@ -459,15 +485,20 @@ fn handshake_info(connection: &Connection) -> QuicInfo {
     let data = connection
         .handshake_data()
         .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+    let conn_id = connection.stable_id();
     match data {
         Some(data) => QuicInfo {
+            conn_id,
             server_name: data.server_name.clone(),
             alpn: data
                 .protocol
                 .as_ref()
                 .map(|protocol| String::from_utf8_lossy(protocol).into_owned()),
         },
-        None => QuicInfo::default(),
+        None => QuicInfo {
+            conn_id,
+            ..QuicInfo::default()
+        },
     }
 }
 
@@ -602,6 +633,24 @@ fn cert_error(reason: &str) -> rustls::Error {
     )))
 }
 
+fn read_error(info: &QuicInfo, error: quinn::ReadError) -> io::Error {
+    // 应用错误码 0 是正常关闭（`QuicWrite::shutdown` 使用）；映射为 EOF，
+    // 避免上层把正常断开打印成 I/O 失败。
+    if let quinn::ReadError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(close)) =
+        &error
+        && close.error_code == quinn::VarInt::from_u32(0)
+    {
+        return io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("QUIC conn {} 正常关闭", info.conn_id),
+        );
+    }
+    io::Error::new(
+        io::ErrorKind::ConnectionReset,
+        format!("QUIC conn {}：{error}", info.conn_id),
+    )
+}
+
 struct QuicShared {
     _endpoint: Arc<Endpoint>,
     connection: Connection,
@@ -638,10 +687,7 @@ impl QuicStream {
         match self.recv.read(buf).await {
             Ok(Some(read)) => Ok(read),
             Ok(None) => Ok(0),
-            Err(error) => Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                error.to_string(),
-            )),
+            Err(error) => Err(read_error(&self.shared.info, error)),
         }
     }
 
@@ -694,10 +740,7 @@ impl QuicRead {
         match self.recv.read(buf).await {
             Ok(Some(read)) => Ok(read),
             Ok(None) => Ok(0),
-            Err(error) => Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                error.to_string(),
-            )),
+            Err(error) => Err(read_error(&self.shared.info, error)),
         }
     }
 
@@ -783,6 +826,16 @@ mod tests {
             server_name: name.to_owned(),
             pins: vec![pin],
             insecure: false,
+            stream_window: MIN_QUIC_STREAM_WINDOW,
+            connection_window: MIN_QUIC_CONNECTION_WINDOW,
+        }
+    }
+
+    fn server(identities: Vec<QuicIdentity>) -> QuicServerOptions {
+        QuicServerOptions {
+            identities,
+            stream_window: MIN_QUIC_STREAM_WINDOW,
+            connection_window: MIN_QUIC_CONNECTION_WINDOW,
         }
     }
 
@@ -790,13 +843,9 @@ mod tests {
     async fn quic_stream_roundtrip() {
         let identity = make_identity("a.srcp");
         let pin = pin_of(&identity);
-        let listener = bind_quic_server(
-            "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![identity],
-            },
-        )
-        .expect("绑定");
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
 
@@ -835,13 +884,9 @@ mod tests {
     async fn wrong_pin_is_rejected() {
         let identity = make_identity("a.srcp");
         let pin = pin_of(&identity);
-        let listener = bind_quic_server(
-            "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![identity],
-            },
-        )
-        .expect("绑定");
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
         // 先制造一次失败的 TLS，accept 必须跳过它并继续服务下一条连接。
@@ -876,13 +921,9 @@ mod tests {
     async fn stalled_stream_does_not_block_others() {
         let identity = make_identity("a.srcp");
         let pin = pin_of(&identity);
-        let listener = bind_quic_server(
-            "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![identity],
-            },
-        )
-        .expect("绑定");
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
 
@@ -924,13 +965,9 @@ mod tests {
     #[tokio::test]
     async fn insecure_skips_pin() {
         let identity = make_identity("a.srcp");
-        let listener = bind_quic_server(
-            "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![identity],
-            },
-        )
-        .expect("绑定");
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
         let server = tokio::spawn(async move {
@@ -957,9 +994,7 @@ mod tests {
         let second_pin = pin_of(&second);
         let listener = bind_quic_server(
             "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![first, second],
-            },
+            server(vec![first, second]),
         )
         .expect("绑定");
         let listener = Arc::new(listener);
@@ -1039,13 +1074,9 @@ mod tests {
     async fn single_identity_accepts_custom_sni() {
         let identity = make_identity("a.srcp");
         let pin = pin_of(&identity);
-        let listener = bind_quic_server(
-            "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![identity],
-            },
-        )
-        .expect("绑定");
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
         let server = tokio::spawn(async move {
@@ -1072,13 +1103,9 @@ mod tests {
     async fn connector_reuses_endpoint() {
         let identity = make_identity("a.srcp");
         let pin = pin_of(&identity);
-        let listener = bind_quic_server(
-            "127.0.0.1:0".parse().expect("地址"),
-            QuicServerOptions {
-                identities: vec![identity],
-            },
-        )
-        .expect("绑定");
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
         let server = tokio::spawn(async move {

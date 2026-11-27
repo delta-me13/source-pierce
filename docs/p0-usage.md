@@ -179,16 +179,17 @@ udp_max_datagram = 65507
   启动打印警告，仅用于开发。
 - 每条控制/数据连接各占一条 QUIC 连接 + 一条双向流；服务端拒绝第二条双向流或
   任何单向流。UDP 仍走应用层 `Datagram` 帧，不使用 QUIC DATAGRAM。
-- 传输参数：`max_idle_timeout` 60 s、keep-alive 关闭、连接窗口 40 MiB、
-  流窗口 32 MiB、`initial_mtu` 1200、0-RTT 关闭；TLS 握手超时 5 s，单 IP
+- 传输参数：`max_idle_timeout` 60 s、keep-alive 关闭、连接窗口 40 MiB 基准
+  （按应用层 `connection_window` 提升到 ≤64 MiB）、流窗口 32 MiB
+  （按应用层 `stream_window` 提升）、`initial_mtu` 1200、0-RTT 关闭；TLS 握手超时 5 s，单 IP
   同时握手上限 16，已封禁 IP 在 TLS 前拒绝；pending 超过 128 时对新连接
   发 Retry 做地址验证。
 - 客户端在进程内共享一个 `QuicConnector`（同一 `Endpoint`/`ClientConfig`），
   控制与数据连接复用 TLS session resumption 缓存；quinn 0.11 不暴露是否命中，
   日志仍不输出该项。
 - QUIC 业务帧 `flags.bit1=0`（TLS 已加密）；zstd 仍可用。
-- 服务端日志输出 QUIC 连接的对端、identity、SNI 与 ALPN；单条连接的 TLS/首流
-  失败限频记录日志，不会让 accept 停摆。
+- 服务端日志输出 QUIC 连接的对端、`conn_id`、identity、`key_id`、SNI 与 ALPN；
+  单条连接的 TLS/首流失败限频记录日志，不会让 accept 停摆。
 
 ### 入口 PROXY protocol
 
@@ -266,7 +267,8 @@ curl -v http://203.0.113.10:2222/
 - 握手/Attach 失败按 IP 限速：10 次失败后临时封禁 30 s；全局 1024、单 IP 16 个
   并发半开握手槽；
 - TCP 流 300 s 无双向数据发送 `Close{RST, idle_timeout}`；
-- 数据连接与流日志带 `conn_id`/`stream_id`，便于池化后排障；
+- 数据连接与流日志带 `conn_id`/`stream_id`，QUIC 控制连接额外带
+  `conn_id`/`key_id`，便于池化后排障；
 - QUIC 控制/数据连接：每条连接独立 TLS 1.3 + 四帧握手，随后控制首帧 `Register`、
   数据首帧 `Attach`；服务端只接受首条双向流；
 - QUIC 证书由 identity 私钥自签，客户端按 SPKI pin + 有效期校验，跳过
@@ -280,8 +282,6 @@ curl -v http://203.0.113.10:2222/
 ## 7. P3 明确限制
 
 - KCP 未实现（P4）；QUIC 目前只有 Tokio 后端，Compio 的 QUIC 属 P5；
-- QUIC 传输连接窗口固定 40 MiB；应用层 `connection_window_bytes` 配到
-  40 MiB 以上时，实际吞吐受传输窗口限制（默认 8 MiB 不受影响）；
 - 服务端进程被 kill 时不会发送 QUIC `CONNECTION_CLOSE`，客户端要等
   `max_idle_timeout` 60 s 才把控制连接判死，因此 QUIC 重连明显慢于 TCP；
   quinn 0.11 不暴露 session resumption 命中状态，日志无法记录；

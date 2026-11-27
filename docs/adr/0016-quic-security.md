@@ -59,7 +59,7 @@ ADR-005 把 QUIC 定为双运行时支持最完整的传输，ADR-008 写“QUIC
    | `keep_alive_interval` | 关闭 | 应用层 `Ping` 已保活，避免双份心跳 |
    | `max_concurrent_bidi_streams` | 1（服务端下发） | 一条 QUIC 连接 = 一条数据连接 |
    | `max_concurrent_uni_streams` | 0 | 不使用单向流 |
-   | `initial_max_data` / `send_window` | 40 MiB | 高于 `buffer_bytes` 上限 32 MiB，保证传输层不先于应用层成为瓶颈 |
+   | `initial_max_data` / `send_window` | 40 MiB 基准，按应用层 `connection_window` 提升（≤64 MiB） | 高于默认应用层窗口，保证传输层不先于应用层成为瓶颈 |
    | `initial_max_stream_data_{bidi_local,bidi_remote}` | 32 MiB | 单流承载整条数据连接 |
    | QUIC DATAGRAM | 关闭 | 业务 UDP 走 `Datagram` 帧，保持三传输一致 |
    | `initial_mtu` | 1200 | 保守默认，避免路径 MTU 问题 |
@@ -70,7 +70,7 @@ ADR-005 把 QUIC 定为双运行时支持最完整的传输，ADR-008 写“QUIC
 
 7. **池与容量**：QUIC 下 `data_connections` 默认 `1..=8`、上限 16；每条数据连接 = 1 条 QUIC 连接 + 1 条双向流 + 1 次 TLS + 1 次应用层握手。`max_data_connections_per_client` 在 QUIC 构建内截断到 16。`auto` 扩缩策略、阈值与 TCP 共用。
 8. **失败与限速**：TLS/ALPN/pin/有效期失败、应用层握手失败、`Attach` 失败都计入与 TCP 相同的 `Limiter`（10 次/IP → 30 s）；`GoAway` 语义不变。对端 `application_close` 按错误码映射为 `Retired`/`Failed`：缩容类不重连，其余按槽位退避重建，不重试同一条连接。
-9. **日志**：QUIC 连接建立时当前输出对端、identity、SNI、ALPN；`conn_id`、QUIC 版本与是否命中 session resumption 未输出（`quinn 0.11` 不暴露后两项）；关闭原因只通过连接错误文本体现，不新增指标面。
+9. **日志**：QUIC 连接建立时输出对端、`conn_id`、identity、`key_id`、SNI、ALPN；QUIC 版本与是否命中 session resumption 未输出（`quinn 0.11` 不暴露）；关闭原因通过连接错误文本体现，不新增指标面。
 10. **P3 范围**：完成 Tokio + QUIC 的控制连接、数据连接池、TCP 与 UDP 目标转发、出口 PP 注入；入口 PP 不变（公网入口仍是 TCP/UDP 监听，与隧道传输无关）。KCP 属 P4。
 
 ## 理由
@@ -111,7 +111,7 @@ P3 已按上述参数落地，以下记录实现时的具体选择与已知偏�
 4. **客户端公钥集合**：`server_public_key` 支持单个路径或数组；第一把用于 `Hello.key_id` 与默认 SNI，所有公钥都作为允许的 pin。这样轮换时可以先分发新公钥，再切服务端。单 identity 端口对未知 SNI 回退到唯一证书，因此 `server_name` 可配置任意 DNS 名；共享端口仍要求 `<key_id_hex>.srcp`，未知 SNI 直接拒绝。
 5. **失败限速**：`bind_quic_server_with` 在创建监听器时注入失败回调；QUIC TLS/ALPN/pin/首流失败在后台握手任务里把对端 IP 交给服务端 `Limiter`，与 TCP 的 10 次/IP → 30 s 共用计数。`bind_quic_server_with_admission` 另在 TLS 之前按来源 IP 做准入：已封禁 IP 直接 `refuse`，不会消耗 TLS/首流槽位。单 IP 同时握手上限 16，全局 256；应用层握手与 `Attach` 失败沿用原有路径。
 6. **池上限**：服务端在 QUIC 控制连接返回的 `RegisterAck.max_data_connections` 截断到 16，并把该值写入 `Session.max_data_connections` 强制生效；客户端在 `transport=quic` 时同时截断 `data_connections` 与 `pool.max` 到 16，并告警。
-7. **连接复用**：客户端在 `serve` 期创建一个 `QuicConnector`（共享 `Endpoint` + `ClientConfig`），控制连接与所有数据连接复用它，因此 rustls 的 TLS 1.3 session resumption 缓存可以跨连接命中。服务端仍按每条连接独立完成 TLS。**偏差**：`quinn 0.11` 未暴露 QUIC 版本与 session resumption 命中状态，因此这两项不写日志。
+7. **连接复用**：客户端在 `serve` 期创建一个 `QuicConnector`（共享 `Endpoint` + `ClientConfig`），控制连接与所有数据连接复用它，因此 rustls 的 TLS 1.3 session resumption 缓存可以跨连接命中。服务端仍按每条连接独立完成 TLS。客户端日志输出 `conn_id`/`key_id`/SNI/ALPN。**偏差**：`quinn 0.11` 未暴露 QUIC 版本与 session resumption 命中状态，因此这两项不写日志。
 8. **0-RTT**：客户端从不调用 `into_0rtt()`，即 0-RTT 关闭；保持 1-RTT。keep-alive 关闭，靠应用层 `Ping`。
 9. **验证**：`srcp-transport` 单元测试覆盖 QUIC 双向流、错误 pin 后监听器继续服务、`insecure` 跳过 pin、单 identity 自定义 SNI、共享端口 SNI 选证书/未知 SNI 拒绝、共享 `QuicConnector` 连续建连；`tests/e2e.sh` 覆盖 QUIC 控制 + 2 数据连接、TCP 4 MiB、UDP 1/1000/60000 B、出口 PP v2、服务端重启重连，以及两个 identity 共享 QUIC 端口。
 
@@ -125,4 +125,4 @@ P3 已按上述参数落地，以下记录实现时的具体选择与已知偏�
 4. **服务端强制 16 条池上限**：`Session.max_data_connections` 使用与 `RegisterAck` 相同的截断值，不再只依赖客户端遵守。
 5. **单 identity 自定义 SNI**：`SniResolver` 对未知 SNI 回退唯一证书；共享端口行为不变。
 6. **TCP `Stream::local_addr`**：改用 accepted socket 的实际本地地址，而不是监听器通配地址。
-7. **已知限制**：QUIC 传输连接窗口固定 40 MiB；应用层 `connection_window` 配到 40 MiB 以上时，实际吞吐受传输窗口限制（默认 8 MiB 不受影响）。
+7. **窗口对齐**：QUIC 传输窗口不再固定 40 MiB，而是按应用层协商值取 `max(配置, 40 MiB)`，保证传输窗口 ≥ 应用层 `connection_window`（上限 64 MiB）。

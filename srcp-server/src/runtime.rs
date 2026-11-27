@@ -197,6 +197,8 @@ async fn serve(config: Config) -> Result<()> {
             address,
             QuicServerOptions {
                 identities: certificates,
+                stream_window: app.config.stream_window,
+                connection_window: app.config.connection_window,
             },
             Arc::new(move |peer| limiter.record_failure(peer.ip())),
             Arc::new(move |peer| !admission.is_blocked(peer.ip())),
@@ -945,8 +947,10 @@ async fn handle_connection(
 
     if let Some(info) = &quic {
         println!(
-            "QUIC 连接 {peer} 已认证：identity={}，SNI={}，ALPN={}",
+            "QUIC 连接 {peer} 已认证：conn_id={}，identity={}，key_id={}，SNI={}，ALPN={}",
+            info.conn_id,
             link.identity.id,
+            link.identity.public.key_id_hex(),
             info.server_name.as_deref().unwrap_or("<none>"),
             info.alpn.as_deref().unwrap_or("<none>")
         );
@@ -1150,7 +1154,9 @@ async fn send_handshake_error(framed: &mut FramedStream, error: &Error) {
 async fn read_frame(read: &mut FramedRead, open: &mut SessionRead) -> CoreResult<Frame> {
     let max = open.wire_max_payload();
     let frame = read.read_frame(max).await.map_err(|error| {
-        eprintln!("读帧 I/O 失败：{error}");
+        if error.kind() != std::io::ErrorKind::UnexpectedEof {
+            eprintln!("读帧 I/O 失败：{error}");
+        }
         Error::Malformed("读帧失败")
     })?;
     open.open_frame(&frame)
