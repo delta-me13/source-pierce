@@ -24,7 +24,7 @@ use srcp_core::session::{
 use srcp_core::udp::{DatagramReassembler, MAX_REASSEMBLY_BYTES, ReassemblyBudget, fragments};
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
-use srcp_transport::{FramedRead, FramedStream, FramedWrite, QuicClientOptions, connect_quic};
+use srcp_transport::{FramedRead, FramedStream, FramedWrite, QuicClientOptions, QuicConnector};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{Notify, mpsc};
@@ -55,10 +55,20 @@ pub fn run(config: Config) -> Result<()> {
 
 async fn serve(config: Config) -> Result<()> {
     let config = Arc::new(config);
+    // 控制与数据连接共用一个 QUIC Endpoint/ClientConfig，TLS session
+    // resumption 缓存才能跨连接复用（ADR-0016）。
+    let quic = if config.transport == Transport::Quic {
+        Some(Arc::new(
+            QuicConnector::new(config.server, quic_options(&config))
+                .context("创建 QUIC 客户端连接器失败")?,
+        ))
+    } else {
+        None
+    };
     let mut backoff = ReconnectBackoff::new();
     loop {
         let registered = Arc::new(AtomicBool::new(false));
-        match run_session(config.clone(), registered.clone()).await {
+        match run_session(config.clone(), registered.clone(), quic.clone()).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 if registered.load(Ordering::Relaxed) {
@@ -75,8 +85,13 @@ async fn serve(config: Config) -> Result<()> {
     }
 }
 
-async fn run_session(config: Arc<Config>, registered: Arc<AtomicBool>) -> Result<()> {
-    let (established, cipher, control_read, control_write) = connect_handshake(&config).await?;
+async fn run_session(
+    config: Arc<Config>,
+    registered: Arc<AtomicBool>,
+    quic: Option<Arc<QuicConnector>>,
+) -> Result<()> {
+    let (established, cipher, control_read, control_write) =
+        connect_handshake(&config, quic.as_deref()).await?;
     let max_frame = established.max_frame;
     println!(
         "已连接 {}，suite={:?}，max_frame={}，zstd={}",
@@ -114,6 +129,7 @@ async fn run_session(config: Arc<Config>, registered: Arc<AtomicBool>) -> Result
         control,
         established.buffer_bytes,
         registered,
+        quic,
     )
     .await
 }
@@ -145,8 +161,27 @@ impl ReconnectBackoff {
     }
 }
 
+fn quic_options(config: &Config) -> QuicClientOptions {
+    let pins = config
+        .public_keys
+        .iter()
+        .map(|key| {
+            let digest = ring::digest::digest(&ring::digest::SHA256, key.spki());
+            let mut pin = [0u8; 32];
+            pin.copy_from_slice(digest.as_ref());
+            pin
+        })
+        .collect();
+    QuicClientOptions {
+        server_name: config.server_name.clone(),
+        pins,
+        insecure: config.insecure,
+    }
+}
+
 async fn connect_handshake(
     config: &Config,
+    quic: Option<&QuicConnector>,
 ) -> Result<(ClientEstablished, SessionCodec, FramedRead, FramedWrite)> {
     let timeout_duration = Duration::from_secs(10);
     let stream = match config.transport {
@@ -155,22 +190,8 @@ async fn connect_handshake(
             .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
             .with_context(|| format!("连接服务端 {} 失败", config.server))?,
         Transport::Quic => {
-            let pins = config
-                .public_keys
-                .iter()
-                .map(|key| {
-                    let digest = ring::digest::digest(&ring::digest::SHA256, key.spki());
-                    let mut pin = [0u8; 32];
-                    pin.copy_from_slice(digest.as_ref());
-                    pin
-                })
-                .collect();
-            let options = QuicClientOptions {
-                server_name: config.server_name.clone(),
-                pins,
-                insecure: config.insecure,
-            };
-            let stream = timeout(timeout_duration, connect_quic(config.server, options))
+            let connector = quic.ok_or_else(|| anyhow::anyhow!("QUIC 连接器未初始化"))?;
+            let stream = timeout(timeout_duration, connector.connect(config.server))
                 .await
                 .map_err(|_| anyhow::anyhow!("QUIC 连接服务端 {} 超时", config.server))?
                 .with_context(|| format!("QUIC 连接服务端 {} 失败", config.server))?;
@@ -438,6 +459,7 @@ async fn writer_task(
     let _ = write.shutdown().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_inner(
     config: Arc<Config>,
     shutdown: Arc<Notify>,
@@ -446,6 +468,7 @@ async fn serve_inner(
     control: Arc<Connection>,
     buffer_bytes: u32,
     registered: Arc<AtomicBool>,
+    quic: Option<Arc<QuicConnector>>,
 ) -> Result<()> {
     let entries: Vec<RegisterEntry> = config
         .tunnels
@@ -506,6 +529,7 @@ async fn serve_inner(
             shutdown.clone(),
             stats.clone(),
             pool_state.clone(),
+            quic.clone(),
         );
     }
 
@@ -537,6 +561,7 @@ async fn serve_inner(
                         shutdown.clone(),
                         stats.clone(),
                         pool_state.clone(),
+                        quic.clone(),
                     );
                     println!(
                         "连接池扩容到 {desired} 条（活跃流 {active}，待发送 {queued} 字节）"
@@ -592,6 +617,7 @@ async fn serve_inner(
                         shutdown.clone(),
                         stats.clone(),
                         pool_state.clone(),
+                        quic.clone(),
                     );
                 }
             }
@@ -631,6 +657,7 @@ fn spawn_data_task(
     shutdown: Arc<Notify>,
     stats: Arc<PoolStats>,
     pool_state: Arc<PoolState>,
+    quic: Option<Arc<QuicConnector>>,
 ) {
     pool.spawn(async move {
         // 每个池槽独立维护退避，避免一条坏连接拖慢其余连接。
@@ -644,6 +671,7 @@ fn spawn_data_task(
                 shutdown.clone(),
                 stats.clone(),
                 pool_state.clone(),
+                quic.clone(),
             )
             .await
             {
@@ -673,8 +701,10 @@ async fn run_data_connection(
     shutdown: Arc<Notify>,
     stats: Arc<PoolStats>,
     pool_state: Arc<PoolState>,
+    quic: Option<Arc<QuicConnector>>,
 ) -> Result<DataExit> {
-    let (established, data_cipher, data_read, data_write) = connect_handshake(&config).await?;
+    let (established, data_cipher, data_read, data_write) =
+        connect_handshake(&config, quic.as_deref()).await?;
     let (data_seal, data_open) = data_cipher.split();
     let data_max = data_open.max_frame();
     let (data_tx, data_rx) = mpsc::channel(256);

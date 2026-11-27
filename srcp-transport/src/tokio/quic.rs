@@ -8,9 +8,9 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
@@ -28,10 +28,16 @@ use x509_cert::der::{Decode, Encode};
 /// 固定 ALPN，与线协议主版本绑定。
 pub const ALPN: &[u8] = b"srcp/1";
 
+/// TLS 握手超时：半开连接不能长期占用 accept 槽位。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// QUIC 建连后等待客户端打开首条双向流的超时。
 const ACCEPT_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// 同一监听器上并发进行 TLS/首流握手的上限。
 const MAX_PENDING_ACCEPTS: usize = 256;
+/// 同一来源 IP 同时处于 TLS/首流握手的连接上限。
+const MAX_PENDING_PER_IP: usize = 16;
+/// pending 超过该值时对新连接发 Retry，要求地址验证后再进入 TLS。
+const RETRY_THRESHOLD: usize = MAX_PENDING_ACCEPTS / 2;
 /// 写半端关闭时等待对端确认流数据的超时。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// 证书有效期允许的时钟偏差。
@@ -77,6 +83,7 @@ pub struct QuicListener {
     endpoint: Arc<Endpoint>,
     local: SocketAddr,
     accepted: Mutex<mpsc::Receiver<io::Result<QuicStream>>>,
+    last_error_log: StdMutex<Option<Instant>>,
 }
 
 impl QuicListener {
@@ -86,14 +93,39 @@ impl QuicListener {
     }
 
     /// 等待一条已完成 TLS 且已打开首条双向流的连接。
+    ///
+    /// 单条连接的 TLS/首流失败已经由 `on_failure` 计数，不应打断监听循环；
+    /// 这里跳过这些错误，只在监听器真正关闭时返回 `Err`。
     pub async fn accept(&self) -> io::Result<QuicStream> {
         let mut accepted = self.accepted.lock().await;
-        accepted.recv().await.unwrap_or_else(|| {
-            Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "QUIC 监听器已关闭",
-            ))
-        })
+        loop {
+            match accepted.recv().await {
+                Some(Ok(stream)) => return Ok(stream),
+                Some(Err(error)) => self.log_accept_error(&error),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "QUIC 监听器已关闭",
+                    ));
+                }
+            }
+        }
+    }
+
+    fn log_accept_error(&self, error: &io::Error) {
+        let now = Instant::now();
+        let mut last = self
+            .last_error_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let should_log = match *last {
+            Some(previous) => now.duration_since(previous) >= Duration::from_secs(1),
+            None => true,
+        };
+        if should_log {
+            eprintln!("QUIC 连接被拒绝：{error}");
+            *last = Some(now);
+        }
     }
 }
 
@@ -113,8 +145,14 @@ async fn finish_incoming(
     let connecting = incoming
         .accept()
         .map_err(|error| io::Error::other(format!("QUIC 接受连接失败（来自 {peer}）：{error}")))?;
-    let connection = connecting
+    let connection = timeout(HANDSHAKE_TIMEOUT, connecting)
         .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("QUIC 握手超时（来自 {peer}）"),
+            )
+        })?
         .map_err(|error| io::Error::other(format!("QUIC 握手失败（来自 {peer}）：{error}")))?;
 
     let (send, recv) = match timeout(ACCEPT_STREAM_TIMEOUT, connection.accept_bi()).await {
@@ -177,6 +215,19 @@ pub fn bind_quic_server_with(
     options: QuicServerOptions,
     on_failure: Arc<dyn Fn(SocketAddr) + Send + Sync>,
 ) -> io::Result<QuicListener> {
+    bind_quic_server_with_admission(address, options, on_failure, Arc::new(|_| true))
+}
+
+/// 绑定 QUIC 服务端监听器，并在 TLS 之前按来源地址做准入检查。
+///
+/// `admit` 返回 `false` 时直接 `refuse`，不进行 TLS 握手；用于把
+/// 已封禁 IP 的检查前移到传输层。
+pub fn bind_quic_server_with_admission(
+    address: SocketAddr,
+    options: QuicServerOptions,
+    on_failure: Arc<dyn Fn(SocketAddr) + Send + Sync>,
+    admit: Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>,
+) -> io::Result<QuicListener> {
     if options.identities.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -227,23 +278,63 @@ pub fn bind_quic_server_with(
         .map_err(|_| io::Error::other("QUIC 监听器需要 Tokio 运行时"))?;
     let (tx, rx) = mpsc::channel(64);
     let semaphore = Arc::new(Semaphore::new(MAX_PENDING_ACCEPTS));
+    let pending_by_ip: Arc<StdMutex<HashMap<IpAddr, usize>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
     let accept_endpoint = endpoint.clone();
     handle.spawn(async move {
         while let Some(incoming) = accept_endpoint.accept().await {
+            let peer = incoming.remote_address();
+            if !admit(peer) {
+                incoming.refuse();
+                continue;
+            }
+            // 高负载时先做地址验证，避免伪造源地址的半开握手占满槽位。
+            let incoming = if semaphore.available_permits() < RETRY_THRESHOLD {
+                match incoming.retry() {
+                    Ok(()) => continue,
+                    Err(error) => error.into_incoming(),
+                }
+            } else {
+                incoming
+            };
             let Ok(permit) = semaphore.clone().try_acquire_owned() else {
                 incoming.refuse();
                 continue;
             };
-            let peer = incoming.remote_address();
+            {
+                let mut pending = pending_by_ip
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let count = pending.entry(peer.ip()).or_insert(0);
+                if *count >= MAX_PENDING_PER_IP {
+                    drop(pending);
+                    incoming.refuse();
+                    drop(permit);
+                    continue;
+                }
+                *count += 1;
+            }
             let tx = tx.clone();
             let on_failure = on_failure.clone();
             let endpoint = accept_endpoint.clone();
+            let pending_by_ip = pending_by_ip.clone();
             tokio::spawn(async move {
                 let result = finish_incoming(incoming, local, endpoint).await;
                 if result.is_err() {
                     on_failure(peer);
                 }
                 let _ = tx.send(result).await;
+                {
+                    let mut pending = pending_by_ip
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(count) = pending.get_mut(&peer.ip()) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            pending.remove(&peer.ip());
+                        }
+                    }
+                }
                 drop(permit);
             });
         }
@@ -253,56 +344,83 @@ pub fn bind_quic_server_with(
         endpoint,
         local,
         accepted: Mutex::new(rx),
+        last_error_log: StdMutex::new(None),
     })
 }
 
-/// 建立一条 QUIC 连接并打开首条双向流。
+/// 可复用的 QUIC 客户端连接器。
+///
+/// 控制与数据连接共用同一个 `Endpoint` 和 `ClientConfig`，因此 rustls 的
+/// TLS session resumption 缓存可以跨连接复用（ADR-0016）。
+pub struct QuicConnector {
+    endpoint: Endpoint,
+    server_name: String,
+}
+
+impl QuicConnector {
+    /// 按服务端地址族创建 UDP endpoint；后续 `connect` 应使用同一地址族。
+    pub fn new(address: SocketAddr, options: QuicClientOptions) -> io::Result<Self> {
+        let bind: SocketAddr = if address.is_ipv4() {
+            "0.0.0.0:0".parse().expect("IPv4 通配地址")
+        } else {
+            "[::]:0".parse().expect("IPv6 通配地址")
+        };
+        let mut endpoint = Endpoint::client(bind)?;
+
+        let tls = client_tls(&options)?;
+        let crypto = QuicClientConfig::try_from(tls)
+            .map_err(|error| io::Error::other(format!("QUIC 客户端配置失败：{error}")))?;
+        let mut config = ClientConfig::new(Arc::new(crypto));
+        config.transport_config(transport_config());
+        endpoint.set_default_client_config(config);
+
+        Ok(Self {
+            endpoint,
+            server_name: options.server_name,
+        })
+    }
+
+    /// 建立一条 QUIC 连接并打开首条双向流。
+    pub async fn connect(&self, address: SocketAddr) -> io::Result<QuicStream> {
+        let local = self.endpoint.local_addr()?;
+        let connecting = self
+            .endpoint
+            .connect(address, &self.server_name)
+            .map_err(|error| io::Error::other(format!("QUIC 连接失败：{error}")))?;
+        let connection = timeout(Duration::from_secs(10), connecting)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "QUIC 握手超时"))?
+            .map_err(|error| io::Error::other(format!("QUIC 握手失败：{error}")))?;
+
+        let (send, recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| io::Error::other(format!("QUIC 打开双向流失败：{error}")))?;
+
+        let info = handshake_info(&connection);
+        let peer = connection.remote_address();
+        let local = SocketAddr::new(connection.local_ip().unwrap_or(local.ip()), local.port());
+        Ok(QuicStream {
+            shared: Arc::new(QuicShared {
+                _endpoint: Arc::new(self.endpoint.clone()),
+                connection,
+                info,
+            }),
+            send,
+            recv,
+            peer,
+            local,
+        })
+    }
+}
+
+/// 建立一条一次性 QUIC 连接；需要跨连接复用握手缓存时用 [`QuicConnector`]。
 pub async fn connect_quic(
     address: SocketAddr,
     options: QuicClientOptions,
 ) -> io::Result<QuicStream> {
-    let bind: SocketAddr = if address.is_ipv4() {
-        "0.0.0.0:0".parse().expect("IPv4 通配地址")
-    } else {
-        "[::]:0".parse().expect("IPv6 通配地址")
-    };
-    let mut endpoint = Endpoint::client(bind)?;
-    let local = endpoint.local_addr()?;
-
-    let tls = client_tls(&options)?;
-    let crypto = QuicClientConfig::try_from(tls)
-        .map_err(|error| io::Error::other(format!("QUIC 客户端配置失败：{error}")))?;
-    let mut config = ClientConfig::new(Arc::new(crypto));
-    config.transport_config(transport_config());
-    endpoint.set_default_client_config(config);
-
-    let connecting = endpoint
-        .connect(address, &options.server_name)
-        .map_err(|error| io::Error::other(format!("QUIC 连接失败：{error}")))?;
-    let connection = timeout(Duration::from_secs(10), connecting)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "QUIC 握手超时"))?
-        .map_err(|error| io::Error::other(format!("QUIC 握手失败：{error}")))?;
-
-    let (send, recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| io::Error::other(format!("QUIC 打开双向流失败：{error}")))?;
-
-    let info = handshake_info(&connection);
-    let peer = connection.remote_address();
-    let local = SocketAddr::new(connection.local_ip().unwrap_or(local.ip()), local.port());
-    Ok(QuicStream {
-        shared: Arc::new(QuicShared {
-            _endpoint: Arc::new(endpoint),
-            connection,
-            info,
-        }),
-        send,
-        recv,
-        peer,
-        local,
-    })
+    let connector = QuicConnector::new(address, options)?;
+    connector.connect(address).await
 }
 
 fn transport_config() -> Arc<TransportConfig> {
@@ -370,7 +488,13 @@ impl std::fmt::Debug for SniResolver {
 impl ResolvesServerCert for SniResolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         match hello.server_name() {
-            Some(name) => self.by_name.get(name).cloned(),
+            // 单 identity 端口把任意 SNI 都落到唯一证书；共享端口仍按
+            // `<key_id>.srcp` 精确匹配，未知 SNI 直接拒绝。
+            Some(name) => self
+                .by_name
+                .get(name)
+                .cloned()
+                .or_else(|| self.default.clone()),
             None => self.default.clone(),
         }
     }
@@ -710,6 +834,7 @@ mod tests {
     #[tokio::test]
     async fn wrong_pin_is_rejected() {
         let identity = make_identity("a.srcp");
+        let pin = pin_of(&identity);
         let listener = bind_quic_server(
             "127.0.0.1:0".parse().expect("地址"),
             QuicServerOptions {
@@ -719,9 +844,14 @@ mod tests {
         .expect("绑定");
         let listener = Arc::new(listener);
         let address = listener.local_addr().expect("本地地址");
-
+        // 先制造一次失败的 TLS，accept 必须跳过它并继续服务下一条连接。
+        let server_listener = listener.clone();
         let server = tokio::spawn(async move {
-            let _ = listener.accept().await;
+            let stream = timeout(Duration::from_secs(5), server_listener.accept())
+                .await
+                .expect("坏连接不应阻塞 accept")
+                .expect("接受下一条连接");
+            drop(stream);
         });
         let result = timeout(
             Duration::from_secs(5),
@@ -730,6 +860,15 @@ mod tests {
         .await
         .expect("连接超时");
         assert!(result.is_err(), "错误 pin 必须失败");
+
+        let mut good = timeout(
+            Duration::from_secs(5),
+            connect_quic(address, client("a.srcp", pin)),
+        )
+        .await
+        .expect("连接超时")
+        .expect("错误 pin 之后仍应能连接");
+        good.write_all(b"x").await.expect("写");
         server.await.expect("服务端任务");
     }
 
@@ -843,9 +982,16 @@ mod tests {
         stream.write_all(b"x").await.expect("写首字节");
         server.await.expect("服务端任务");
 
-        // 第二条：SNI=first，但 pin 是 second，证书选择后 pin 必须失败。
+        // 第二条：SNI=first，但 pin 是 second，证书选择后 pin 必须失败；
+        // 失败连接不能毒化监听器，随后一条匹配连接仍必须成功。
         let server_listener = listener.clone();
-        let server = tokio::spawn(async move { server_listener.accept().await.is_err() });
+        let server = tokio::spawn(async move {
+            let stream = timeout(Duration::from_secs(5), server_listener.accept())
+                .await
+                .expect("坏连接不应阻塞 accept")
+                .expect("接受后续连接");
+            drop(stream);
+        });
         let result = timeout(
             Duration::from_secs(5),
             connect_quic(address, client("first.srcp", second_pin)),
@@ -853,21 +999,109 @@ mod tests {
         .await
         .expect("连接超时");
         assert!(result.is_err(), "pin 与所选证书不匹配时必须失败");
-        assert!(
-            server.await.expect("服务端任务"),
-            "pin 不匹配时服务端也必须失败"
-        );
+        let mut good = timeout(
+            Duration::from_secs(5),
+            connect_quic(address, client("first.srcp", first_pin)),
+        )
+        .await
+        .expect("连接超时")
+        .expect("pin 失败后监听器仍应可用");
+        good.write_all(b"x").await.expect("写首字节");
+        server.await.expect("服务端任务");
 
-        // 第三条：未知 SNI 没有证书可用，服务端握手必须失败。
-        // 客户端可能等到空闲超时才报错，所以只等服务端结果并中止客户端任务。
+        // 第三条：未知 SNI 没有证书可用，握手必须失败；监听器仍能服务下一条。
         let server_listener = listener.clone();
-        let server = tokio::spawn(async move { server_listener.accept().await.is_err() });
-        let client_task = tokio::spawn(connect_quic(address, client("unknown.srcp", first_pin)));
-        let server_failed = timeout(Duration::from_secs(5), server)
-            .await
-            .expect("服务端超时")
-            .expect("服务端任务");
-        assert!(server_failed, "未知 SNI 必须失败");
-        client_task.abort();
+        let server = tokio::spawn(async move {
+            let stream = timeout(Duration::from_secs(5), server_listener.accept())
+                .await
+                .expect("未知 SNI 不应阻塞 accept")
+                .expect("接受后续连接");
+            drop(stream);
+        });
+        let unknown = timeout(
+            Duration::from_secs(2),
+            connect_quic(address, client("unknown.srcp", first_pin)),
+        )
+        .await;
+        assert!(!matches!(unknown, Ok(Ok(_))), "未知 SNI 必须失败");
+        let mut good = timeout(
+            Duration::from_secs(5),
+            connect_quic(address, client("first.srcp", first_pin)),
+        )
+        .await
+        .expect("连接超时")
+        .expect("未知 SNI 之后监听器仍应可用");
+        good.write_all(b"x").await.expect("写首字节");
+        server.await.expect("服务端任务");
+    }
+
+    #[tokio::test]
+    async fn single_identity_accepts_custom_sni() {
+        let identity = make_identity("a.srcp");
+        let pin = pin_of(&identity);
+        let listener = bind_quic_server(
+            "127.0.0.1:0".parse().expect("地址"),
+            QuicServerOptions {
+                identities: vec![identity],
+            },
+        )
+        .expect("绑定");
+        let listener = Arc::new(listener);
+        let address = listener.local_addr().expect("本地地址");
+        let server = tokio::spawn(async move {
+            let mut stream = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("单 identity 自定义 SNI 应被接受")
+                .expect("接受连接");
+            let mut byte = [0u8; 1];
+            stream.read(&mut byte).await.expect("读");
+        });
+
+        let mut stream = timeout(
+            Duration::from_secs(5),
+            connect_quic(address, client("custom.example", pin)),
+        )
+        .await
+        .expect("连接超时")
+        .expect("单 identity 端口应接受任意 SNI");
+        stream.write_all(b"x").await.expect("写");
+        server.await.expect("服务端任务");
+    }
+
+    #[tokio::test]
+    async fn connector_reuses_endpoint() {
+        let identity = make_identity("a.srcp");
+        let pin = pin_of(&identity);
+        let listener = bind_quic_server(
+            "127.0.0.1:0".parse().expect("地址"),
+            QuicServerOptions {
+                identities: vec![identity],
+            },
+        )
+        .expect("绑定");
+        let listener = Arc::new(listener);
+        let address = listener.local_addr().expect("本地地址");
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut stream = timeout(Duration::from_secs(5), listener.accept())
+                    .await
+                    .expect("接受连接")
+                    .expect("流");
+                let mut byte = [0u8; 1];
+                stream.read(&mut byte).await.expect("读");
+            }
+        });
+
+        let connector = QuicConnector::new(address, client("a.srcp", pin)).expect("创建连接器");
+        for _ in 0..2 {
+            let stream = timeout(Duration::from_secs(5), connector.connect(address))
+                .await
+                .expect("连接超时")
+                .expect("连接");
+            let (_read, mut write) = stream.into_split();
+            write.write_all(b"x").await.expect("写");
+            write.shutdown().await.expect("关闭");
+        }
+        server.await.expect("服务端任务");
     }
 }

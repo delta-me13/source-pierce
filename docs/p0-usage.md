@@ -93,7 +93,8 @@ max_data_connections_per_client = 16   # 1..=64
 - 隧道必须同时存在于 `[[server.tunnel]]` 与 token 的 `users[]` 中；
 - 多个 identity 可复用同一个 `listen_tcp`，按 `Hello.key_id` 选择身份；
 - 多个 identity 也可复用同一个 `listen_quic`，服务端按 SNI（`<key_id_hex>.srcp`）
-  选择证书；共享 QUIC 端口时客户端必须发送匹配的 SNI，单 identity 端口可省略；
+  选择证书；共享 QUIC 端口时客户端必须发送匹配的 SNI，单 identity 端口可省略
+  或使用任意 DNS 名（回退到唯一证书）；
 - `listen_tcp` 与 `listen_quic` 可以使用相同数字端口（TCP 与 UDP 不同层）；
   KCP 与 QUIC 同为 UDP，P4 接入后会校验冲突；
 - `listen_kcp` 仍会直接报错（P4）；
@@ -173,17 +174,21 @@ udp_max_datagram = 65507
 - 客户端 `server_public_key` 必填；pin 是 `SHA-256(SPKI)` 全 32 字节。校验顺序：
   TLS 握手 → SPKI pin → 有效期 → ALPN `srcp/1`；不校验证书链、SAN 或 hostname。
 - `server_name` 缺省为 `<key_id_hex>.srcp`；共享 QUIC 端口必须使用该默认名，
-  否则服务端找不到证书。
+  否则服务端找不到证书。单 identity 端口接受任意 SNI（包括自定义 DNS 名）。
 - `insecure = true` 只跳过 pin 与有效期，仍会校验 ALPN 与应用层 `Hello/Auth`；
   启动打印警告，仅用于开发。
 - 每条控制/数据连接各占一条 QUIC 连接 + 一条双向流；服务端拒绝第二条双向流或
   任何单向流。UDP 仍走应用层 `Datagram` 帧，不使用 QUIC DATAGRAM。
 - 传输参数：`max_idle_timeout` 60 s、keep-alive 关闭、连接窗口 40 MiB、
-  流窗口 32 MiB、`initial_mtu` 1200、0-RTT 关闭、session resumption 开启。
+  流窗口 32 MiB、`initial_mtu` 1200、0-RTT 关闭；TLS 握手超时 5 s，单 IP
+  同时握手上限 16，已封禁 IP 在 TLS 前拒绝；pending 超过 128 时对新连接
+  发 Retry 做地址验证。
+- 客户端在进程内共享一个 `QuicConnector`（同一 `Endpoint`/`ClientConfig`），
+  控制与数据连接复用 TLS session resumption 缓存；quinn 0.11 不暴露是否命中，
+  日志仍不输出该项。
 - QUIC 业务帧 `flags.bit1=0`（TLS 已加密）；zstd 仍可用。
-- 服务端日志输出 QUIC 连接的对端、identity、SNI 与 ALPN；TLS/首流失败与 TCP
-  共用每 IP 失败限速。quinn 0.11 未暴露“是否命中 session resumption”和
-  QUIC 版本，日志不输出这两项。
+- 服务端日志输出 QUIC 连接的对端、identity、SNI 与 ALPN；单条连接的 TLS/首流
+  失败限频记录日志，不会让 accept 停摆。
 
 ### 入口 PROXY protocol
 
@@ -265,14 +270,18 @@ curl -v http://203.0.113.10:2222/
 - QUIC 控制/数据连接：每条连接独立 TLS 1.3 + 四帧握手，随后控制首帧 `Register`、
   数据首帧 `Attach`；服务端只接受首条双向流；
 - QUIC 证书由 identity 私钥自签，客户端按 SPKI pin + 有效期校验，跳过
-  SAN/hostname；共享端口按 SNI 选证书；
+  SAN/hostname；共享端口按 SNI 选证书，单 identity 端口未知 SNI 回退唯一证书；
 - QUIC 池与 TCP 共用 `auto` 扩缩策略，客户端与服务端都把上限收敛到 16；
-- TLS/ALPN/pin/首流失败计入与 TCP 相同的每 IP 失败限速；
+  服务端在 `Session` 上强制该上限，不依赖客户端遵守 ack；
+- TLS/ALPN/pin/首流失败计入与 TCP 相同的每 IP 失败限速；已封禁 IP 在 TLS 前
+  拒绝，单 IP 同时握手上限 16，避免半开连接占满全局槽位；
 - QUIC 重启后客户端按退避重连控制连接并重建数据连接池（E2E 覆盖）。
 
 ## 7. P3 明确限制
 
 - KCP 未实现（P4）；QUIC 目前只有 Tokio 后端，Compio 的 QUIC 属 P5；
+- QUIC 传输连接窗口固定 40 MiB；应用层 `connection_window_bytes` 配到
+  40 MiB 以上时，实际吞吐受传输窗口限制（默认 8 MiB 不受影响）；
 - 服务端进程被 kill 时不会发送 QUIC `CONNECTION_CLOSE`，客户端要等
   `max_idle_timeout` 60 s 才把控制连接判死，因此 QUIC 重连明显慢于 TCP；
   quinn 0.11 不暴露 session resumption 命中状态，日志无法记录；

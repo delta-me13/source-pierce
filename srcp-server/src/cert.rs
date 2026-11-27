@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use time::OffsetDateTime;
+use x509_cert::der::{Decode, Encode};
 
 use crate::config::Identity;
 
@@ -87,6 +88,33 @@ fn external_cert(identity: &Identity, path: &std::path::Path) -> Result<Identity
     if pem.tag() != "CERTIFICATE" {
         anyhow::bail!(
             "identity {} 的 QUIC 证书 {} 标签必须是 CERTIFICATE",
+            identity.id,
+            path.display()
+        );
+    }
+    // 启动时 rustls 还会校验一次；这里提前给出可读错误，避免 `cert gen`
+    // 导出与 identity 不匹配的证书却打印正确的 pin。
+    let certificate = x509_cert::Certificate::from_der(pem.contents()).with_context(|| {
+        format!(
+            "identity {} 的 QUIC 证书 {} 不是有效 X.509",
+            identity.id,
+            path.display()
+        )
+    })?;
+    let spki = certificate
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .with_context(|| {
+            format!(
+                "identity {} 的 QUIC 证书 {} SPKI 编码失败",
+                identity.id,
+                path.display()
+            )
+        })?;
+    if spki.as_slice() != identity.public.spki().as_slice() {
+        anyhow::bail!(
+            "identity {} 的 QUIC 证书 {} 公钥与 identity 公钥不匹配",
             identity.id,
             path.display()
         );

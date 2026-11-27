@@ -233,7 +233,7 @@ impl Listener {
         match self {
             Self::Tcp(listener) => {
                 let (stream, peer) = listener.accept().await?;
-                let local = listener.local_addr()?;
+                let local = stream.local_addr()?;
                 Ok(Stream::tcp(stream, peer, local))
             }
             #[cfg(feature = "quic")]

@@ -42,8 +42,8 @@ pub use backend::{FramedRead, FramedStream, FramedWrite};
 pub use backend::{Listener, Stream, accept, connect, spawn_connection};
 #[cfg(feature = "quic")]
 pub use backend::{
-    QuicClientOptions, QuicIdentity, QuicListener, QuicServerOptions, bind_quic_server,
-    bind_quic_server_with, connect_quic,
+    QuicClientOptions, QuicConnector, QuicIdentity, QuicListener, QuicServerOptions,
+    bind_quic_server, bind_quic_server_with, bind_quic_server_with_admission, connect_quic,
 };
 
 /// 当前后端的具体流类型。

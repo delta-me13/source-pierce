@@ -17,6 +17,7 @@ tokio-backend = [
     "dep:rcgen",
     "dep:time",
     "dep:rustls-pki-types",
+    "dep:x509-cert",
 ]
 compio-backend = ["srcp-transport/compio-backend"]
 
@@ -35,3 +36,4 @@ tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "mac
 rcgen = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
+x509-cert = { workspace = true, optional = true }

@@ -1223,6 +1223,7 @@ dependencies = [
  "time",
  "tokio",
  "toml",
+ "x509-cert",
 ]
 
 [[package]]

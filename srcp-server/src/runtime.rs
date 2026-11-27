@@ -26,7 +26,7 @@ use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{
     FramedRead, FramedStream, FramedWrite, Listener, QuicIdentity, QuicServerOptions, Stream,
-    bind_quic_server_with,
+    bind_quic_server_with_admission,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -192,12 +192,14 @@ async fn serve(config: Config) -> Result<()> {
             });
         }
         let limiter = app.limiter.clone();
-        let listener = bind_quic_server_with(
+        let admission = app.limiter.clone();
+        let listener = bind_quic_server_with_admission(
             address,
             QuicServerOptions {
                 identities: certificates,
             },
             Arc::new(move |peer| limiter.record_failure(peer.ip())),
+            Arc::new(move |peer| !admission.is_blocked(peer.ip())),
         )
         .with_context(|| format!("绑定 QUIC 控制端口 {address} 失败"))?;
         println!(
@@ -286,7 +288,12 @@ impl App {
         false
     }
 
-    fn create_session(&self, client_id: &str, buffer_bytes: u32) -> Arc<Session> {
+    fn create_session(
+        &self,
+        client_id: &str,
+        buffer_bytes: u32,
+        max_data_connections: u16,
+    ) -> Arc<Session> {
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let mut attach_token = [0u8; 16];
         // SystemRandom 失败等同于致命错误；用 UUID 风格的回退避免静默零 token。
@@ -300,7 +307,7 @@ impl App {
             attach_token,
             closed: AtomicBool::new(false),
             data: Mutex::new(DataPool::default()),
-            max_data_connections: self.config.max_data_connections_per_client,
+            max_data_connections,
             admission: Arc::new(Admission::new(buffer_bytes)),
             admission_notify: Arc::new(Notify::new()),
             reassembly_budget: Arc::new(ReassemblyBudget::new(MAX_REASSEMBLY_BYTES)),
@@ -1414,17 +1421,23 @@ fn register_batch(
         });
     }
 
-    if session.is_none() && entries.iter().any(|entry| entry.status.is_ok()) {
-        *session = Some(app.create_session(&token.client_id, buffer_bytes));
-    }
-
+    // QUIC 每条数据连接 = 一条 QUIC 连接 + 一次 TLS/应用层握手，配额必须在
+    // 服务端强制，不能只靠 RegisterAck 下发给客户端。
     let max_data_connections = if transport == Transport::Quic {
         app.config.max_data_connections_per_client.min(16)
     } else {
         app.config.max_data_connections_per_client
     };
+    if session.is_none() && entries.iter().any(|entry| entry.status.is_ok()) {
+        *session = Some(app.create_session(&token.client_id, buffer_bytes, max_data_connections));
+    }
+
     let (session_id, attach_token, max_data_connections) = match session {
-        Some(session) => (session.id, session.attach_token, max_data_connections),
+        Some(session) => (
+            session.id,
+            session.attach_token,
+            session.max_data_connections,
+        ),
         None => (0, [0u8; 16], 0),
     };
 

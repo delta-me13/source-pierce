@@ -31,7 +31,7 @@
 
 三种传输都跑同一套 `Hello/HelloAck/Auth/AuthAck` 握手，之后跑同一套帧。服务端身份私钥只用于 `sig_s` 与 QUIC 证书；客户端 token 只用于 `mac_c/mac_s2`；QUIC 已有 TLS 1.3 ECDHE，因此不发送应用层 ECDH 公钥、不派生应用层会话密钥。
 
-QUIC 传输参数（P3 已实现，ADR-0016）：ALPN 固定 `srcp/1`；每条 QUIC 连接由客户端先开一条双向流，控制连接首帧 `Register`、数据连接首帧 `Attach`，服务端在 TLS 完成后等首条双向流（10 s 超时），只接受首条；首条之后出现双向流或任何单向流即协议错误并关闭整条连接；不使用 QUIC DATAGRAM，UDP 目标仍走 `Datagram` 帧；`max_idle_timeout` 60 s、`keep_alive` 关闭（应用层 `Ping` 保活）、连接窗口 40 MiB / 流窗口 32 MiB 不低于应用层窗口、`initial_mtu` 1200；0-RTT 关闭、session resumption 启用；证书自签 ECDSA P-256（identity 私钥），客户端按 SPKI 全 32 字节 pin + 有效期校验，跳过 SAN/hostname；共享监听地址按 SNI `<key_id_hex>.srcp` 选择证书，单 identity 端口允许无 SNI。QUIC 业务帧 `flags.bit1=0`，zstd 仍可协商；池上限 16。
+QUIC 传输参数（P3 已实现，ADR-0016）：ALPN 固定 `srcp/1`；每条 QUIC 连接由客户端先开一条双向流，控制连接首帧 `Register`、数据连接首帧 `Attach`，服务端在 TLS（5 s 超时）完成后等首条双向流（10 s 超时），只接受首条；首条之后出现双向流或任何单向流即协议错误并关闭整条连接；不使用 QUIC DATAGRAM，UDP 目标仍走 `Datagram` 帧；`max_idle_timeout` 60 s、`keep_alive` 关闭（应用层 `Ping` 保活）、连接窗口 40 MiB / 流窗口 32 MiB、`initial_mtu` 1200；0-RTT 关闭、session resumption 启用（客户端共享 `QuicConnector`）；证书自签 ECDSA P-256（identity 私钥），客户端按 SPKI 全 32 字节 pin + 有效期校验，跳过 SAN/hostname；共享监听地址按 SNI `<key_id_hex>.srcp` 选择证书，单 identity 端口允许无 SNI 或任意 SNI（回退唯一证书）。QUIC 业务帧 `flags.bit1=0`，zstd 仍可协商；池上限 16。
 
 ### 2.2 消息序列
 

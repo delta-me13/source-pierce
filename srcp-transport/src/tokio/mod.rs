@@ -14,8 +14,8 @@ pub use framed::{FramedRead, FramedStream, FramedWrite};
 pub use net::{Listener, Stream, accept, connect};
 #[cfg(feature = "quic")]
 pub use quic::{
-    QuicClientOptions, QuicIdentity, QuicListener, QuicServerOptions, bind_quic_server,
-    bind_quic_server_with, connect_quic,
+    QuicClientOptions, QuicConnector, QuicIdentity, QuicListener, QuicServerOptions,
+    bind_quic_server, bind_quic_server_with, bind_quic_server_with_admission, connect_quic,
 };
 pub use tcp::spawn_connection;
 
