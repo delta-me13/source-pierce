@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QUIC 传输的 E2E 检查：TCP echo、出口 PP v2 与 UDP（含 60 KB 分片）。"""
+"""UDP 传输（QUIC/KCP）的 E2E 检查：TCP echo、出口 PP v2 与 UDP（含 60 KB 分片）。"""
 
 import argparse
 

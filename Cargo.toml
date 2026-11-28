@@ -24,6 +24,7 @@ thiserror = "2"
 toml = "0.8"
 zeroize = { version = "1", features = ["derive"] }
 zstd = { version = "0.13", default-features = false }
+kcp = "=0.5.3"
 
 srcp-core = { path = "srcp-core" }
 srcp-proxy = { path = "srcp-proxy" }

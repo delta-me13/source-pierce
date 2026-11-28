@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P3 端到端检查：TCP 与 QUIC 传输、TCP/UDP 转发、出口/入口 PP、UDP 限额、控制连接重连。
+# P4 端到端检查：TCP/KCP/QUIC 传输、TCP/UDP 转发、出口/入口 PP、UDP 限额、控制连接重连。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +28,13 @@ QUIC_PP_TUNNEL_PORT="${QUIC_PP_TUNNEL_PORT:-27123}"
 QUIC_SHARED_PORT="${QUIC_SHARED_PORT:-27130}"
 QUIC_SHARED_A_PORT="${QUIC_SHARED_A_PORT:-27131}"
 QUIC_SHARED_B_PORT="${QUIC_SHARED_B_PORT:-27132}"
+KCP_CONTROL_PORT="${KCP_CONTROL_PORT:-27140}"
+KCP_ECHO_TUNNEL_PORT="${KCP_ECHO_TUNNEL_PORT:-27141}"
+KCP_UDP_TUNNEL_PORT="${KCP_UDP_TUNNEL_PORT:-27142}"
+KCP_PP_TUNNEL_PORT="${KCP_PP_TUNNEL_PORT:-27143}"
+KCP_SHARED_PORT="${KCP_SHARED_PORT:-27150}"
+KCP_SHARED_A_PORT="${KCP_SHARED_A_PORT:-27151}"
+KCP_SHARED_B_PORT="${KCP_SHARED_B_PORT:-27152}"
 
 native_path() {
     case "$(uname -s)" in
@@ -65,10 +72,15 @@ QUIC_CLIENT_PID=""
 QUIC_SHARED_SERVER_PID=""
 QUIC_SHARED_CLIENT_A_PID=""
 QUIC_SHARED_CLIENT_B_PID=""
+KCP_SERVER_PID=""
+KCP_CLIENT_PID=""
+KCP_SHARED_SERVER_PID=""
+KCP_SHARED_CLIENT_A_PID=""
+KCP_SHARED_CLIENT_B_PID=""
 TARGET_PID=""
 
 cleanup() {
-    for pid in "$QUIC_SHARED_CLIENT_B_PID" "$QUIC_SHARED_CLIENT_A_PID" "$QUIC_SHARED_SERVER_PID" "$QUIC_CLIENT_PID" "$QUIC_SERVER_PID" "$CLIENT_PID" "$SERVER_PID" "$TARGET_PID"; do
+    for pid in "$KCP_SHARED_CLIENT_B_PID" "$KCP_SHARED_CLIENT_A_PID" "$KCP_SHARED_SERVER_PID" "$KCP_CLIENT_PID" "$KCP_SERVER_PID" "$QUIC_SHARED_CLIENT_B_PID" "$QUIC_SHARED_CLIENT_A_PID" "$QUIC_SHARED_SERVER_PID" "$QUIC_CLIENT_PID" "$QUIC_SERVER_PID" "$CLIENT_PID" "$SERVER_PID" "$TARGET_PID"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
         fi
@@ -342,6 +354,104 @@ echo "== 重连后检查 =="
     --udp-limited-port "$UDP_LIMITED_TUNNEL_PORT" \
     --pp-tcp-v1-port "$PP_TCP_V1_PORT"
 
+
+echo "== KCP 传输：控制连接 + 2 条数据连接 + TCP/UDP + 出口 PP v2 =="
+cat >"$TMP/server-kcp.toml" <<EOF
+[server]
+public_listen = "127.0.0.1"
+
+[[server.identity]]
+id = "k1"
+key = "$TMP_NATIVE/keys/server-k1.key"
+listen_kcp = "127.0.0.1:$KCP_CONTROL_PORT"
+
+[[server.token]]
+secret = "$TOKEN"
+identity = "k1"
+client_id = "office-a"
+users = ["alice"]
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "echo"
+proto = "tcp"
+remote_port = $KCP_ECHO_TUNNEL_PORT
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "pp"
+proto = "tcp"
+remote_port = $KCP_PP_TUNNEL_PORT
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "udp"
+proto = "udp"
+remote_port = $KCP_UDP_TUNNEL_PORT
+EOF
+
+cat >"$TMP/client-kcp.toml" <<EOF
+[client]
+server = "127.0.0.1:$KCP_CONTROL_PORT"
+transport = "kcp"
+server_public_key = "$TMP_NATIVE/keys/server-k1.pub"
+token = "$TOKEN"
+data_connections = 2
+max_frame = 16384
+stream_window_bytes = 65536
+connection_window_bytes = 262144
+max_buffer_bytes = 1048576
+zstd = true
+
+[[client.tunnel]]
+user = "alice"
+name = "echo"
+target = "127.0.0.1:$ECHO_TARGET_PORT"
+
+[[client.tunnel]]
+user = "alice"
+name = "pp"
+target = "127.0.0.1:$PROXY_TARGET_PORT"
+proxy_protocol = "v2"
+
+[[client.tunnel]]
+user = "alice"
+name = "udp"
+target = "udp://127.0.0.1:$UDP_ECHO_TARGET_PORT"
+EOF
+
+"$SERVER_BIN" --config "$TMP_NATIVE/server-kcp.toml" >"$TMP/server-kcp.log" 2>&1 &
+KCP_SERVER_PID=$!
+wait_log "$TMP/server-kcp.log" "KCP 控制监听"
+"$CLIENT_BIN" --config "$TMP_NATIVE/client-kcp.toml" >"$TMP/client-kcp.log" 2>&1 &
+KCP_CLIENT_PID=$!
+wait_log "$TMP/client-kcp.log" "注册完成"
+wait_log "$TMP/client-kcp.log" "数据连接 conn=" 2
+sleep 1
+"$PYTHON" tests/e2e_quic_check.py \
+    --echo-port "$KCP_ECHO_TUNNEL_PORT" \
+    --proxy-port "$KCP_PP_TUNNEL_PORT" \
+    --udp-port "$KCP_UDP_TUNNEL_PORT"
+grep -q "KCP 连接" "$TMP/server-kcp.log"
+
+echo "== KCP 重启重连（KCP 无 FIN；控制 Ping 触发重传/空闲超时后重连）=="
+kill "$KCP_SERVER_PID"
+wait "$KCP_SERVER_PID" 2>/dev/null || true
+KCP_SERVER_PID=""
+sleep 2
+"$SERVER_BIN" --config "$TMP_NATIVE/server-kcp.toml" >"$TMP/server-kcp2.log" 2>&1 &
+KCP_SERVER_PID=$!
+wait_log "$TMP/server-kcp2.log" "KCP 控制监听"
+wait_log "$TMP/client-kcp.log" "注册完成" 2 240
+wait_log "$TMP/client-kcp.log" "数据连接 conn=" 4 240
+"$PYTHON" tests/e2e_quic_check.py \
+    --echo-port "$KCP_ECHO_TUNNEL_PORT" \
+    --proxy-port "$KCP_PP_TUNNEL_PORT" \
+    --udp-port "$KCP_UDP_TUNNEL_PORT"
+
 echo "== QUIC 传输：控制连接 + 2 条数据连接 + TCP/UDP + 出口 PP v2 =="
 cat >"$TMP/server-quic.toml" <<EOF
 [server]
@@ -528,5 +638,122 @@ wait_log "$TMP/client-shared-b.log" "注册完成"
     --second-port "$QUIC_SHARED_B_PORT"
 grep -q "identity=k1" "$TMP/server-shared.log"
 grep -q "identity=k2" "$TMP/server-shared.log"
+
+
+echo "== KCP 共享端口：多 identity 按 Hello.key_id 选择身份 =="
+cat >"$TMP/server-kcp-shared.toml" <<EOF
+[server]
+public_listen = "127.0.0.1"
+
+[[server.identity]]
+id = "k1"
+key = "$TMP_NATIVE/keys/server-k1.key"
+listen_kcp = "127.0.0.1:$KCP_SHARED_PORT"
+
+[[server.identity]]
+id = "k2"
+key = "$TMP_NATIVE/keys/server-k2.key"
+listen_kcp = "127.0.0.1:$KCP_SHARED_PORT"
+
+[[server.token]]
+secret = "$TOKEN"
+identity = "k1"
+client_id = "office-a"
+users = ["alice"]
+
+[[server.token]]
+secret = "$TOKEN2"
+identity = "k2"
+client_id = "office-b"
+users = ["alice"]
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "echo"
+proto = "tcp"
+remote_port = $KCP_SHARED_A_PORT
+
+[[server.tunnel]]
+client_id = "office-b"
+user = "alice"
+name = "echo"
+proto = "tcp"
+remote_port = $KCP_SHARED_B_PORT
+EOF
+
+cat >"$TMP/client-kcp-shared-a.toml" <<EOF
+[client]
+server = "127.0.0.1:$KCP_SHARED_PORT"
+transport = "kcp"
+server_public_key = "$TMP_NATIVE/keys/server-k1.pub"
+token = "$TOKEN"
+data_connections = 1
+
+[[client.tunnel]]
+user = "alice"
+name = "echo"
+target = "127.0.0.1:$ECHO_TARGET_PORT"
+EOF
+
+cat >"$TMP/client-kcp-shared-b.toml" <<EOF
+[client]
+server = "127.0.0.1:$KCP_SHARED_PORT"
+transport = "kcp"
+server_public_key = "$TMP_NATIVE/keys/server-k2.pub"
+token = "$TOKEN2"
+data_connections = 1
+
+[[client.tunnel]]
+user = "alice"
+name = "echo"
+target = "127.0.0.1:$ECHO_TARGET_PORT"
+EOF
+
+"$SERVER_BIN" --config "$TMP_NATIVE/server-kcp-shared.toml" >"$TMP/server-kcp-shared.log" 2>&1 &
+KCP_SHARED_SERVER_PID=$!
+wait_log "$TMP/server-kcp-shared.log" "KCP 控制监听"
+"$CLIENT_BIN" --config "$TMP_NATIVE/client-kcp-shared-a.toml" >"$TMP/client-kcp-shared-a.log" 2>&1 &
+KCP_SHARED_CLIENT_A_PID=$!
+"$CLIENT_BIN" --config "$TMP_NATIVE/client-kcp-shared-b.toml" >"$TMP/client-kcp-shared-b.log" 2>&1 &
+KCP_SHARED_CLIENT_B_PID=$!
+wait_log "$TMP/client-kcp-shared-a.log" "注册完成"
+wait_log "$TMP/client-kcp-shared-b.log" "注册完成"
+"$PYTHON" tests/e2e_quic_shared_check.py \
+    --first-port "$KCP_SHARED_A_PORT" \
+    --second-port "$KCP_SHARED_B_PORT"
+grep -q "identity=k1" "$TMP/server-kcp-shared.log"
+grep -q "identity=k2" "$TMP/server-kcp-shared.log"
+
+
+echo "== KCP 与 QUIC 同 UDP 地址必须拒绝 =="
+cat >"$TMP/server-kcp-conflict.toml" <<EOF
+[server]
+public_listen = "127.0.0.1"
+
+[[server.identity]]
+id = "k1"
+key = "$TMP_NATIVE/keys/server-k1.key"
+listen_kcp = "127.0.0.1:$KCP_CONTROL_PORT"
+listen_quic = "127.0.0.1:$KCP_CONTROL_PORT"
+
+[[server.token]]
+secret = "$TOKEN"
+identity = "k1"
+client_id = "office-a"
+users = ["alice"]
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "echo"
+proto = "tcp"
+remote_port = $KCP_ECHO_TUNNEL_PORT
+EOF
+if "$SERVER_BIN" --config "$TMP_NATIVE/server-kcp-conflict.toml" >"$TMP/server-kcp-conflict.log" 2>&1; then
+    echo "KCP/QUIC 同地址未被拒绝" >&2
+    exit 1
+fi
+grep -q "冲突" "$TMP/server-kcp-conflict.log"
 
 echo "E2E ok"

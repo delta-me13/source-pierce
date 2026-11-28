@@ -1,15 +1,16 @@
-# P3 使用说明（Tokio + TCP/QUIC）
+# P4 使用说明（Tokio + TCP/KCP/QUIC）
 
-- 状态：P3 可用，2026-11-27
-- 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD（TCP）、zstd、
+- 状态：P4 可用，2026-11-28
+- 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD（TCP/KCP）、zstd、
   控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol、
   UDP 转发（分片/映射/队列/限额/空闲回收）、UDP 出口 PP v2、
   TCP/UDP 入口 PP（`trusted_proxies` 强制）、接收窗口与本地准入执行、
   控制/数据连接重连退避、握手/Attach 失败限速、流空闲超时、
-  **QUIC 传输（自签证书 + SPKI pin、ALPN `srcp/1`、一连接一双向流、池上限 16）**
-- 未包含：KCP（P4）、Compio 运行时（P5/P6）、控制面高可用、指标/管理面
+  **QUIC 传输（自签证书 + SPKI pin、ALPN `srcp/1`、一连接一双向流、池上限 16）**、
+  **KCP 传输（`kcp 0.5.3` sans-IO + 自建 UDP mux、单 socket 多 conv、池上限 16）**
+- 未包含：Compio 运行时（P5/P6）、控制面高可用、指标/管理面
 
-> 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P2 更新。
+> 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P4 更新。
 
 ## 1. 构建
 
@@ -19,7 +20,7 @@ cargo test --workspace
 bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/QUIC 传输、UDP echo、出口/入口 PP、限额与重连
 ```
 
-默认启用 Tokio 后端。Compio 构建目前只保留骨架，P3 运行时会明确提示暂不支持。
+默认启用 Tokio 后端。Compio 构建目前只保留骨架，运行时会明确提示暂不支持（P5/P6）。
 
 ## 2. 生成身份密钥与 token
 
@@ -50,7 +51,8 @@ max_client_buffer_bytes = 33554432 # 1 MiB–1 GiB
 id = "k1"
 key = "keys/server-k1.key"
 listen_tcp = "0.0.0.0:7000"        # 控制 + 数据连接共用入口
-# listen_quic = "0.0.0.0:7000"     # 可选：同一 identity 同时开 QUIC（TCP/UDP 端口可复用数字）
+# listen_kcp = "0.0.0.0:7001"      # 可选：KCP（UDP），不能与 QUIC 同地址
+# listen_quic = "0.0.0.0:7002"     # 可选：QUIC（UDP），与 KCP 分开监听
 # cert = "certs/server-k1.pem"     # 可选：外部证书；为空时用私钥自签
 
 [[server.token]]
@@ -82,6 +84,17 @@ udp_rate_limit_pps = 0             # 每流入站包速率；0=不限
 
 [server.pool]
 max_data_connections_per_client = 16   # 1..=64
+
+[server.kcp]                       # 可选；不写则用默认值
+mtu = 1400                         # 576..=1500
+nodelay = true
+interval = 10                      # ms
+resend = 2
+no_congestion = false
+send_window = 256
+receive_window = 256
+session_timeout_secs = 180
+close_timeout_secs = 5
 ```
 
 规则：
@@ -92,22 +105,22 @@ max_data_connections_per_client = 16   # 1..=64
 - token 的 `identity` 必须引用存在的 identity 别名；
 - 隧道必须同时存在于 `[[server.tunnel]]` 与 token 的 `users[]` 中；
 - 多个 identity 可复用同一个 `listen_tcp`，按 `Hello.key_id` 选择身份；
+- 多个 identity 也可复用同一个 `listen_kcp`，按 `Hello.key_id` 选择身份；
 - 多个 identity 也可复用同一个 `listen_quic`，服务端按 SNI（`<key_id_hex>.srcp`）
   选择证书；共享 QUIC 端口时客户端必须发送匹配的 SNI，单 identity 端口可省略
   或使用任意 DNS 名（回退到唯一证书）；
-- `listen_tcp` 与 `listen_quic` 可以使用相同数字端口（TCP 与 UDP 不同层）；
-  KCP 与 QUIC 同为 UDP，P4 接入后会校验冲突；
-- `listen_kcp` 仍会直接报错（P4）；
+- `listen_tcp` 与 `listen_kcp`/`listen_quic` 可以使用相同数字端口（TCP 与 UDP
+  不同层）；KCP 与 QUIC 同为 UDP，配置加载阶段会拒绝同地址/同端口冲突；
 - 三层容量必须满足 `max_frame ≤ stream_window ≤ connection_window ≤ buffer`；
   最终生效值逐项取客户端/服务端的较小值；
-- QUIC 下服务端把 `max_data_connections_per_client` 截断到 16（ADR-0016）。
+- QUIC/KCP 下服务端把 `max_data_connections_per_client` 截断到 16（ADR-0016/0020）。
 
 ## 4. 客户端配置
 
 ```toml
 [client]
 server = "203.0.113.10:7000"
-transport = "quic"                # tcp（默认）| quic
+transport = "quic"                # tcp（默认）| kcp | quic
 server_public_key = "keys/server-k1.pub"
 # 轮换时可写数组；第一把用于 Hello.key_id，其余只用于证书 pin
 # server_public_key = ["keys/server-k1.pub", "keys/server-k2.pub"]
@@ -120,6 +133,17 @@ stream_window_bytes = 262144
 connection_window_bytes = 8388608
 max_buffer_bytes = 33554432
 zstd = true
+
+[client.kcp]                      # 可选；不写则用默认值；两端 MTU/窗口应一致
+mtu = 1400
+nodelay = true
+interval = 10
+resend = 2
+no_congestion = false
+send_window = 256
+receive_window = 256
+session_timeout_secs = 180
+close_timeout_secs = 5
 
 [client.pool]                     # 仅 data_connections = "auto" 时参与扩缩
 min = 1
@@ -240,7 +264,7 @@ curl -v http://203.0.113.10:2222/
 服务端启动时会先绑定全部 `[[server.tunnel]]` 端口；客户端注册前，公网连接会被
 立即丢弃。客户端注册后，服务端按“活跃流最少 + 轮询”把新流分配到池中的连接。
 
-## 6. P3 已实现的协议点
+## 6. P3/P4 已实现的协议点
 
 - `Hello/HelloAck` 增加 `stream_window`、`connection_window`、`buffer_bytes`，
   逐项取 `min` 并校验 `max_frame ≤ stream ≤ connection ≤ buffer`；
@@ -277,14 +301,30 @@ curl -v http://203.0.113.10:2222/
   服务端在 `Session` 上强制该上限，不依赖客户端遵守 ack；
 - TLS/ALPN/pin/首流失败计入与 TCP 相同的每 IP 失败限速；已封禁 IP 在 TLS 前
   拒绝，单 IP 同时握手上限 16，避免半开连接占满全局槽位；
-- QUIC 重启后客户端按退避重连控制连接并重建数据连接池（E2E 覆盖）。
+- QUIC 重启后客户端按退避重连控制连接并重建数据连接池（E2E 覆盖）；
+- KCP 控制/数据连接共用一个客户端 UDP socket，服务端按 `(peer, conv)` 路由；
+  控制连接首帧 `Register`、数据连接首帧 `Attach`，与 TCP 完全相同；
+- KCP 新会话只接受首个 `PUSH(sn=0)`，创建前执行 IP 预认证；全局 4096、单 IP 64
+  个 session，accept 队列 256；
+- KCP 池与 QUIC 一样收敛到 16；日志带 `conv`、`peer`、`local`、`identity`/`key_id`；
+- KCP 不启用内置 AES/FEC，业务帧仍由应用层 AEAD 保护；MTU 1400、窗口 256、
+  `nodelay(10 ms, resend=2)`；
+- KCP 与 QUIC 同为 UDP，配置阶段拒绝同地址/同端口冲突；同一 KCP 地址的多个
+  identity 自动合并，按 `Hello.key_id` 选身份；
+- KCP 重启后客户端按退避重连控制连接并重建数据连接池（E2E 覆盖；有 Ping 时约 30–90 s，完全静默时最长 180 s）。
 
-## 7. P3 明确限制
+## 7. P4 明确限制
 
-- KCP 未实现（P4）；QUIC 目前只有 Tokio 后端，Compio 的 QUIC 属 P5；
+- QUIC/KCP 目前只有 Tokio 后端，Compio 的 QUIC 属 P5、KCP 属 P6；
 - 服务端进程被 kill 时不会发送 QUIC `CONNECTION_CLOSE`，客户端要等
   `max_idle_timeout` 60 s 才把控制连接判死，因此 QUIC 重连明显慢于 TCP；
   quinn 0.11 不暴露 session resumption 命中状态，日志无法记录；
+- KCP 没有 FIN：客户端异常消失时服务端靠 90 s 应用层空闲、180 s
+  `session_timeout`，或发送侧 12 次重传后的 dead-link 释放；正常 `Drop` 也只做
+  本地 flush，对端不会立即收到关闭。
+  `kcp 0.5.3` 不暴露 RTT/重传计数，日志只有 `conv` 与收发错误；
+- KCP 无 FEC，弱网只依赖 ARQ 重传；KCP 头（conv/sn/长度）在 UDP 上可见，
+  业务数据由应用层 AEAD 保护；
 - 入口 PP 仍只服务于 TCP/UDP 公网入口，与隧道传输无关；同端口混合探测未实现；
 - UDP 不保证可靠：服务端队列满、映射超限、PP 解析失败都会丢整个数据报；
   客户端目标→隧道方向由数据连接写队列背压，突发时表现为内核丢包；

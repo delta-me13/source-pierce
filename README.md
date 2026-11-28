@@ -2,20 +2,23 @@
 
 内网穿透工具：公网入口 + 内网客户端，支持 TCP / UDP 隧道、连接池与 PROXY protocol。
 
-> **状态：P3 可用（Tokio + TCP/QUIC）。** 身份签名、token 认证、临时 X25519、
+> **状态：P4 可用（Tokio + TCP/KCP/QUIC）。** 身份签名、token 认证、临时 X25519、
 > 应用层 AEAD、zstd、控制连接注册、`N/auto` 数据连接池、三层握手容量、
 > TCP 出口 PROXY protocol v1/v2、UDP 转发（分片/映射/队列/限额）、
 > UDP 出口 PP v2、TCP/UDP 入口 PP（`trusted_proxies` 强制）、接收窗口/本地准入、
 > 控制/数据连接退避与失败限速已打通。QUIC 支持自签证书 + SPKI pin、ALPN
-> `srcp/1`、一连接一双向流与池上限 16；KCP 仍按路线后置（P4）。使用说明见
-> [P3 使用说明](docs/p0-usage.md)，路线见 [ADR-0010](docs/adr/0010-roadmap.md)。
+> `srcp/1`、一连接一双向流与池上限 16；KCP 使用 `kcp 0.5.3` sans-IO + 自建
+> UDP mux，客户端控制/数据连接共用一个 socket、按 conv 复用，池上限 16。
+> 使用说明见 [P4 使用说明](docs/p0-usage.md)，路线见
+> [ADR-0010](docs/adr/0010-roadmap.md)，KCP 决策见
+> [ADR-0020](docs/adr/0020-kcp-tokio-mux.md)。
 
 ## 结构
 
 | Crate | 职责 | 运行时 |
 |---|---|---|
 | `srcp-core` | 握手、帧编解码、AEAD、流控（sans-IO，不做 I/O） | 无 |
-| `srcp-transport` | 后端选择、TCP/QUIC 连接与 driver（KCP 预留） | Tokio **或** Compio |
+| `srcp-transport` | 后端选择、TCP/KCP/QUIC 连接与 driver | Tokio **或** Compio（KCP/QUIC 仅 Tokio） |
 | `srcp-proxy` | PROXY protocol v1/v2 解析与构造 | 无 |
 | `srcp-server` | 公网入口、隧道注册、连接池 | 择一 |
 | `srcp-client` | 内网侧连接池与转发 | 择一 |
@@ -37,7 +40,7 @@ cargo build -p srcp-server -p srcp-client
 ./target/debug/srcp-client --config client.toml
 ```
 
-完整的配置字段、端口绑定规则与验证方式见 [P3 使用说明](docs/p0-usage.md)。
+完整的配置字段、端口绑定规则与验证方式见 [P4 使用说明](docs/p0-usage.md)。
 
 默认使用 Tokio 后端：
 
@@ -69,7 +72,7 @@ cargo check -p srcp-client --no-default-features --features compio-backend
 | 传输 | 认证 | 加密 |
 |---|---|---|
 | TCP | 服务端身份签名 + 客户端 token HMAC | 临时 X25519 派生密钥 + 应用层 AEAD |
-| KCP | 服务端身份签名 + 客户端 token HMAC | 临时 X25519 派生密钥 + 应用层 AEAD（不用 KCP 自带 AES-CFB 作为安全层） |
+| KCP | 服务端身份签名 + 客户端 token HMAC | 临时 X25519 派生密钥 + 应用层 AEAD（不启用 KCP 内置加密/FEC） |
 | QUIC | TLS 证书 pin + 服务端 `sig_s` + 客户端 token HMAC | TLS 1.3 / QUIC 包保护，不叠加应用层 AEAD |
 
 TCP/KCP 的会话密钥来自每连接临时 X25519，token 与固定身份私钥都不参与 KDF，因此 token 或私钥日后泄露不能解密历史流量。服务端支持多身份密钥与多 token；隧道命名空间为 `(client_id, user, name)`，与密钥解耦。
@@ -80,7 +83,7 @@ TCP/KCP 的会话密钥来自每连接临时 X25519，token 与固定身份私�
 
 ## 文档
 
-- [P3 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
+- [P4 使用说明](docs/p0-usage.md) — 密钥、token、配置、启动与限制
 - [ADR 索引](docs/adr/README.md) — 已冻结的架构决策与状态
 - [线格式 v1](docs/protocol/wire-v1.md) — 帧头、握手、流控与 UDP
 - [架构评审 2026-11-19](docs/architecture/review-2026-11-19.md) — 缺口清单

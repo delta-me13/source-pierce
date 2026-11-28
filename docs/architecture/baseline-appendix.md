@@ -20,12 +20,12 @@ srcp/
 ```toml
 # srcp-transport/Cargo.toml
 [features]
-default = []
-tokio-backend  = ["dep:tokio", "dep:quinn", "dep:rust_tokio_kcp", "dep:proxy-protocol-rs"]
-compio-backend = ["dep:compio", "dep:compio-quic"]
+default = ["tcp"]
 tcp  = []
-kcp  = []
-quic = []
+kcp  = ["dep:kcp", "dep:ring"]
+quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
+tokio-backend  = ["dep:tokio", "dep:srcp-core"]
+compio-backend = ["dep:compio"]
 
 # srcp-server/Cargo.toml（服务端：Tokio 全传输）
 [dependencies]
@@ -35,7 +35,7 @@ srcp-transport = { path = "...", default-features = false,
 # srcp-client/Cargo.toml（客户端：Compio，追求低延迟）
 [dependencies]
 srcp-transport = { path = "...", default-features = false,
-                   features = ["compio-backend", "tcp", "quic"] }
+                   features = ["compio-backend", "tcp"] }
 ```
 
 ## 附录 C：配置示例

@@ -25,8 +25,8 @@ use srcp_core::udp::{DatagramReassembler, MAX_REASSEMBLY_BYTES, ReassemblyBudget
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{
-    FramedRead, FramedStream, FramedWrite, Listener, QuicIdentity, QuicServerOptions, Stream,
-    bind_quic_server_with_admission,
+    FramedRead, FramedStream, FramedWrite, KcpServerOptions, Listener, QuicIdentity,
+    QuicServerOptions, Stream, bind_kcp_server_with_admission, bind_quic_server_with_admission,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -139,13 +139,20 @@ async fn serve(config: Config) -> Result<()> {
         }
     }
 
-    // 同一地址的多个 identity 合并到一个监听器：TCP 按 key_id 选身份，
-    // QUIC 按 SNI 选证书（ADR-0016）。
+    // 同一地址的多个 identity 合并到一个监听器：TCP/KCP 按 Hello.key_id
+    // 选身份，QUIC 按 SNI 选证书（ADR-0016/0019）。
     let mut tcp_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
     let mut quic_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
+    let mut kcp_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
     for identity in &app.config.identities {
         if let Some(address) = identity.listen_tcp {
             tcp_groups
+                .entry(address)
+                .or_default()
+                .push(identity.clone());
+        }
+        if let Some(address) = identity.listen_kcp {
+            kcp_groups
                 .entry(address)
                 .or_default()
                 .push(identity.clone());
@@ -157,8 +164,8 @@ async fn serve(config: Config) -> Result<()> {
                 .push(identity.clone());
         }
     }
-    if tcp_groups.is_empty() && quic_groups.is_empty() {
-        anyhow::bail!("没有可监听的 TCP/QUIC 控制地址");
+    if tcp_groups.is_empty() && quic_groups.is_empty() && kcp_groups.is_empty() {
+        anyhow::bail!("没有可监听的 TCP/KCP/QUIC 控制地址");
     }
 
     let mut control_listeners = Vec::new();
@@ -174,6 +181,27 @@ async fn serve(config: Config) -> Result<()> {
                 .collect::<Vec<_>>()
         );
         control_listeners.push((address, Listener::Tcp(listener), identities));
+    }
+    for (address, identities) in kcp_groups {
+        let admission = app.limiter.clone();
+        let listener = bind_kcp_server_with_admission(
+            address,
+            KcpServerOptions {
+                kcp: app.config.kcp,
+                ..KcpServerOptions::default()
+            },
+            Arc::new(move |ip| !admission.is_blocked(ip)),
+        )
+        .await
+        .with_context(|| format!("绑定 KCP 控制端口 {address} 失败"))?;
+        println!(
+            "KCP 控制监听 {address}，identity={:?}",
+            identities
+                .iter()
+                .map(|id| id.id.clone())
+                .collect::<Vec<_>>()
+        );
+        control_listeners.push((address, Listener::Kcp(listener), identities));
     }
     for (address, identities) in quic_groups {
         let mut certificates = Vec::with_capacity(identities.len());
@@ -890,7 +918,7 @@ enum StreamEvent {
 async fn run_control_listener(
     app: Arc<App>,
     address: SocketAddr,
-    listener: Listener,
+    mut listener: Listener,
     allowed: Arc<HashSet<[u8; 16]>>,
 ) {
     loop {
@@ -930,6 +958,7 @@ async fn handle_connection(
 ) -> Result<()> {
     let peer = stream.peer_addr();
     let quic = stream.quic_info().cloned();
+    let kcp = stream.kcp_info().cloned();
     let framed_transport = stream.transport();
     let mut framed = FramedStream::new(stream);
     let Some(permit) = app.limiter.begin_handshake(peer.ip()) else {
@@ -953,6 +982,15 @@ async fn handle_connection(
             link.identity.public.key_id_hex(),
             info.server_name.as_deref().unwrap_or("<none>"),
             info.alpn.as_deref().unwrap_or("<none>")
+        );
+    }
+    if let Some(info) = &kcp {
+        println!(
+            "KCP 连接 {peer} 已认证：conv={}，identity={}，key_id={}，local={}",
+            info.conv,
+            link.identity.id,
+            link.identity.public.key_id_hex(),
+            info.local
         );
     }
 
@@ -1432,9 +1470,10 @@ fn register_batch(
         });
     }
 
-    // QUIC 每条数据连接 = 一条 QUIC 连接 + 一次 TLS/应用层握手，配额必须在
-    // 服务端强制，不能只靠 RegisterAck 下发给客户端。
-    let max_data_connections = if transport == Transport::Quic {
+    // QUIC 每条数据连接 = 一条 QUIC 连接 + 一次 TLS/应用层握手；KCP 每条
+    // 数据连接是一个 conv，但服务端同样要把池上限收敛到 16，不能只靠
+    // RegisterAck 下发给客户端。
+    let max_data_connections = if matches!(transport, Transport::Quic | Transport::Kcp) {
         app.config.max_data_connections_per_client.min(16)
     } else {
         app.config.max_data_connections_per_client

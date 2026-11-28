@@ -13,6 +13,7 @@ default = ["tokio-backend"]
 tokio-backend = [
     "srcp-transport/tokio-backend",
     "srcp-transport/quic",
+    "srcp-transport/kcp",
     "dep:tokio",
     "dep:rcgen",
     "dep:time",

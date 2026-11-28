@@ -1,6 +1,6 @@
 //! 客户端 TOML 配置加载与校验。
 //!
-//! P3 支持固定 `N` / `auto` 数据连接池、TCP/UDP 目标与 QUIC 传输。
+//! P4 支持固定 `N` / `auto` 数据连接池、TCP/UDP 目标与 TCP/KCP/QUIC 传输。
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -16,6 +16,7 @@ use srcp_core::frame::Transport;
 use srcp_core::session::validate_identifier;
 use srcp_core::wire::Proto;
 use srcp_proxy::ProxyProtocol;
+use srcp_transport::KcpOptions;
 
 #[derive(Debug, Deserialize)]
 struct RawConfig {
@@ -56,6 +57,59 @@ struct RawClient {
     tunnel: Vec<RawTunnel>,
     #[serde(default)]
     pool: RawPool,
+    #[serde(default)]
+    kcp: RawKcp,
+}
+
+/// KCP 参数；字段缺省时使用 `KcpOptions::default()`。
+#[derive(Debug, Default, Deserialize)]
+struct RawKcp {
+    mtu: Option<usize>,
+    nodelay: Option<bool>,
+    interval: Option<i32>,
+    resend: Option<i32>,
+    no_congestion: Option<bool>,
+    send_window: Option<u16>,
+    receive_window: Option<u16>,
+    session_timeout_secs: Option<u64>,
+    close_timeout_secs: Option<u64>,
+}
+
+impl RawKcp {
+    fn into_options(self) -> Result<KcpOptions> {
+        let mut options = KcpOptions::default();
+        if let Some(value) = self.mtu {
+            options.mtu = value;
+        }
+        if let Some(value) = self.nodelay {
+            options.nodelay = value;
+        }
+        if let Some(value) = self.interval {
+            options.interval = value;
+        }
+        if let Some(value) = self.resend {
+            options.resend = value;
+        }
+        if let Some(value) = self.no_congestion {
+            options.no_congestion = value;
+        }
+        if let Some(value) = self.send_window {
+            options.send_window = value;
+        }
+        if let Some(value) = self.receive_window {
+            options.receive_window = value;
+        }
+        if let Some(value) = self.session_timeout_secs {
+            options.session_timeout = Duration::from_secs(value);
+        }
+        if let Some(value) = self.close_timeout_secs {
+            options.close_timeout = Duration::from_secs(value);
+        }
+        options
+            .validate()
+            .context("client.kcp 参数非法")
+            .map(|()| options)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,6 +312,8 @@ pub struct Config {
     pub max_buffer_bytes: u32,
     /// 是否启用 zstd。
     pub zstd: bool,
+    /// KCP 参数。
+    pub kcp: KcpOptions,
 }
 
 impl std::fmt::Debug for Config {
@@ -297,10 +353,11 @@ impl Config {
 
         let transport = match raw.transport.as_str() {
             "tcp" => Transport::Tcp,
+            "kcp" => Transport::Kcp,
             "quic" => Transport::Quic,
-            "kcp" => bail!("client.transport=kcp 属于 P4，当前只支持 tcp / quic"),
-            other => bail!("client.transport={other} 非法（tcp / quic）"),
+            other => bail!("client.transport={other} 非法（tcp / kcp / quic）"),
         };
+        let kcp = raw.kcp.into_options()?;
         if raw.insecure && transport != Transport::Quic {
             bail!("client.insecure 只对 transport=quic 生效");
         }
@@ -407,17 +464,22 @@ impl Config {
         // 池上限截断到 16。
         let mut pool_min = raw.pool.min;
         let mut pool_max = raw.pool.max;
-        if transport == Transport::Quic {
-            const QUIC_POOL_CAP: u16 = 16;
+        if matches!(transport, Transport::Quic | Transport::Kcp) {
+            const UDP_POOL_CAP: u16 = 16;
+            let label = if transport == Transport::Quic {
+                "QUIC"
+            } else {
+                "KCP"
+            };
             if let DataConnections::Fixed(count) = data_connections
-                && count > QUIC_POOL_CAP
+                && count > UDP_POOL_CAP
             {
-                eprintln!("QUIC 下 data_connections={count} 超过上限，截断到 {QUIC_POOL_CAP}");
-                data_connections = DataConnections::Fixed(QUIC_POOL_CAP);
+                eprintln!("{label} 下 data_connections={count} 超过上限，截断到 {UDP_POOL_CAP}");
+                data_connections = DataConnections::Fixed(UDP_POOL_CAP);
             }
-            if pool_max > QUIC_POOL_CAP {
-                eprintln!("QUIC 下 pool.max={pool_max} 超过上限，截断到 {QUIC_POOL_CAP}");
-                pool_max = QUIC_POOL_CAP;
+            if pool_max > UDP_POOL_CAP {
+                eprintln!("{label} 下 pool.max={pool_max} 超过上限，截断到 {UDP_POOL_CAP}");
+                pool_max = UDP_POOL_CAP;
             }
             pool_min = pool_min.min(pool_max);
         }
@@ -457,6 +519,7 @@ impl Config {
             connection_window: raw.connection_window_bytes,
             max_buffer_bytes: raw.max_buffer_bytes,
             zstd: raw.zstd,
+            kcp,
         })
     }
 

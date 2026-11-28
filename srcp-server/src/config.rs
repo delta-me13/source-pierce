@@ -1,6 +1,6 @@
 //! 服务端 TOML 配置加载与校验。
 //!
-//! P3 启用 TCP 与 QUIC；`listen_kcp` 仍明确报错，避免静默忽略用户以为已启用的传输。
+//! P4 启用 TCP、KCP 与 QUIC；三种传输可以同时监听不同地址。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -17,6 +17,7 @@ use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, FlowLimits, STREA
 use srcp_core::session::validate_identifier;
 use srcp_core::wire::Proto;
 use srcp_proxy::ProxyProtocol;
+use srcp_transport::KcpOptions;
 
 use crate::trust::TrustedProxies;
 
@@ -39,6 +40,8 @@ struct RawServer {
     trusted_proxies: Vec<String>,
     #[serde(default)]
     pool: RawPool,
+    #[serde(default)]
+    kcp: RawKcp,
     #[serde(default = "default_stream_window")]
     stream_window_bytes: u32,
     #[serde(default = "default_connection_window")]
@@ -71,6 +74,63 @@ impl Default for RawPool {
             max_data_connections_per_client: default_max_data_connections(),
         }
     }
+}
+
+/// KCP 参数；字段缺省时使用 `KcpOptions::default()`。
+#[derive(Debug, Default, Deserialize)]
+struct RawKcp {
+    mtu: Option<usize>,
+    nodelay: Option<bool>,
+    interval: Option<i32>,
+    resend: Option<i32>,
+    no_congestion: Option<bool>,
+    send_window: Option<u16>,
+    receive_window: Option<u16>,
+    session_timeout_secs: Option<u64>,
+    close_timeout_secs: Option<u64>,
+}
+
+impl RawKcp {
+    fn into_options(self) -> Result<KcpOptions> {
+        let mut options = KcpOptions::default();
+        if let Some(value) = self.mtu {
+            options.mtu = value;
+        }
+        if let Some(value) = self.nodelay {
+            options.nodelay = value;
+        }
+        if let Some(value) = self.interval {
+            options.interval = value;
+        }
+        if let Some(value) = self.resend {
+            options.resend = value;
+        }
+        if let Some(value) = self.no_congestion {
+            options.no_congestion = value;
+        }
+        if let Some(value) = self.send_window {
+            options.send_window = value;
+        }
+        if let Some(value) = self.receive_window {
+            options.receive_window = value;
+        }
+        if let Some(value) = self.session_timeout_secs {
+            options.session_timeout = Duration::from_secs(value);
+        }
+        if let Some(value) = self.close_timeout_secs {
+            options.close_timeout = Duration::from_secs(value);
+        }
+        options
+            .validate()
+            .context("server.kcp 参数非法")
+            .map(|()| options)
+    }
+}
+
+/// 两个 UDP 监听地址是否可能冲突。通配地址与同端口的任意具体地址视为冲突。
+fn udp_addresses_conflict(left: SocketAddr, right: SocketAddr) -> bool {
+    left.port() == right.port()
+        && (left.ip() == right.ip() || left.ip().is_unspecified() || right.ip().is_unspecified())
 }
 
 fn default_public_listen() -> String {
@@ -206,6 +266,8 @@ pub struct Identity {
     pub public: PublicKey,
     /// 该身份暴露的 TCP 控制端口。
     pub listen_tcp: Option<SocketAddr>,
+    /// 该身份暴露的 KCP 控制端口。
+    pub listen_kcp: Option<SocketAddr>,
     /// 该身份暴露的 QUIC 控制端口。
     pub listen_quic: Option<SocketAddr>,
     /// 可选的 QUIC 证书 PEM；为空时启动期用私钥自签。
@@ -218,6 +280,7 @@ impl std::fmt::Debug for Identity {
             .field("id", &self.id)
             .field("key_id", &hex_lower(&self.public.key_id()))
             .field("listen_tcp", &self.listen_tcp)
+            .field("listen_kcp", &self.listen_kcp)
             .field("listen_quic", &self.listen_quic)
             .field("cert", &self.cert)
             .finish_non_exhaustive()
@@ -295,6 +358,8 @@ pub struct Config {
     pub max_client_buffer_bytes: u32,
     /// 入口 PP 可信源网段。
     pub trusted_proxies: TrustedProxies,
+    /// KCP 参数。
+    pub kcp: KcpOptions,
 }
 
 impl std::fmt::Debug for Config {
@@ -336,6 +401,7 @@ impl Config {
             .with_context(|| format!("server.public_listen 不是 IP：{}", raw.public_listen))?;
         let trusted_proxies = TrustedProxies::parse(&raw.trusted_proxies)
             .context("server.trusted_proxies 含非法 CIDR")?;
+        let kcp = raw.kcp.into_options()?;
 
         FlowLimits::new(
             MAX_MAX_FRAME,
@@ -354,12 +420,6 @@ impl Config {
         for identity in raw.identity {
             if !aliases.insert(identity.id.clone()) {
                 bail!("重复的 identity id：{}", identity.id);
-            }
-            if identity.listen_kcp.is_some() {
-                bail!(
-                    "identity {} 配置了 KCP；P4 才实现 KCP，请先移除 listen_kcp",
-                    identity.id
-                );
             }
             let key_path = resolve(base, &identity.key);
             let key_bytes = std::fs::read(&key_path)
@@ -382,6 +442,15 @@ impl Config {
                 }
                 None => None,
             };
+            let listen_kcp = match identity.listen_kcp {
+                Some(address) => {
+                    has_listener = true;
+                    Some(address.parse().with_context(|| {
+                        format!("identity {} 的 listen_kcp 非法：{address}", identity.id)
+                    })?)
+                }
+                None => None,
+            };
             let listen_quic = match identity.listen_quic {
                 Some(address) => {
                     has_listener = true;
@@ -397,12 +466,33 @@ impl Config {
                 key,
                 public,
                 listen_tcp,
+                listen_kcp,
                 listen_quic,
                 cert,
             }));
         }
         if !has_listener {
-            bail!("至少一个 [[server.identity]] 必须配置 listen_tcp 或 listen_quic");
+            bail!("至少一个 [[server.identity]] 必须配置 listen_tcp、listen_kcp 或 listen_quic");
+        }
+
+        // KCP 与 QUIC 都是 UDP，不能在同一地址上同时监听。即使地址字符串
+        // 不完全相同，通配地址与具体地址在端口相同时也可能冲突，这里提前报错。
+        for kcp_identity in &identities {
+            let Some(kcp_address) = kcp_identity.listen_kcp else {
+                continue;
+            };
+            for quic_identity in &identities {
+                let Some(quic_address) = quic_identity.listen_quic else {
+                    continue;
+                };
+                if udp_addresses_conflict(kcp_address, quic_address) {
+                    bail!(
+                        "identity {} 的 listen_kcp={kcp_address} 与 identity {} 的 listen_quic={quic_address} 冲突（同为 UDP）",
+                        kcp_identity.id,
+                        quic_identity.id
+                    );
+                }
+            }
         }
 
         let identity_aliases: HashSet<String> = identities
@@ -579,6 +669,7 @@ impl Config {
 
         Ok(Self {
             public_listen,
+            kcp,
             identities,
             tokens,
             tunnels,
@@ -692,6 +783,28 @@ mod tests {
 
         let plain = "01234567890123456789012345678901";
         assert_eq!(decode_secret(plain).expect("plain"), plain.as_bytes());
+    }
+
+    #[test]
+    fn kcp_defaults_and_bounds() {
+        let options = RawKcp::default().into_options().expect("默认 KCP 参数");
+        assert_eq!(options.mtu, 1400);
+        assert!(options.nodelay);
+
+        let invalid = RawKcp {
+            mtu: Some(128),
+            ..RawKcp::default()
+        };
+        assert!(invalid.into_options().is_err());
+    }
+
+    #[test]
+    fn udp_wildcard_conflicts_with_specific_address() {
+        let wildcard: SocketAddr = "0.0.0.0:7000".parse().unwrap();
+        let specific: SocketAddr = "127.0.0.1:7000".parse().unwrap();
+        let other_port: SocketAddr = "127.0.0.1:7001".parse().unwrap();
+        assert!(udp_addresses_conflict(wildcard, specific));
+        assert!(!udp_addresses_conflict(specific, other_port));
     }
 
     #[test]

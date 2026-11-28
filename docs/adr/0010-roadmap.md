@@ -14,7 +14,7 @@
 | **P1** | 数据连接池（固定 `N` / `auto`）+ 三层容量协商（流/连接/本地准入）+ 出口 PROXY header 注入（TCP v1/v2、UDP v2） | 连接池与容量在两端；PP 运行时无关 |
 | **P2** | UDP 转发（`Datagram` 帧、映射表、超时/丢弃策略）+ 入口 PROXY 解析（`trusted_proxies` 强制） | UDP 在服务端/客户端两侧，PP 支持反代部署 |
 | **P3** | Tokio + QUIC（`quinn`） | 成熟生态快速验证 |
-| **P4** | Tokio + KCP（`rust_tokio_kcp`） | 弱网场景 |
+| **P4** | Tokio + KCP（`kcp` sans-IO + 自建 UDP mux，ADR-0020） | 弱网场景 |
 | **P5** | Compio 后端：TCP + QUIC（`compio-quic`） | 验证 completion-based I/O 收益 |
 | **P6** | Compio 后端：KCP（sans-IO + `compio::net::UdpSocket`） | 工作量最大，最后攻克 |
 
@@ -27,6 +27,7 @@
 - **2026-11-24：P2 可用（Tokio + TCP）。** `Datagram` 分片/重组、UDP 隧道预绑定与访客映射、服务端访客→隧道方向每流队列（包/字节双上限 + 客户端准入）、反向/客户端固定深度通道 + 准入、60 s 空闲回收、`udp_max_flows`、UDP 出口 PP v2 已接入；入口 PP 支持 TCP v1/v2（独立端口）与 UDP v2（每报解析、`trusted_proxies` 强制），并纳入 `tests/e2e.sh`。客户端目标→隧道方向由数据连接写队列背压。2026-11-26 补每流计数（收/发/丢弃分因）与每会话 8 MiB 分片重组预算，以 stderr 日志输出；指标/管理面仍缺；QUIC 已于 P3 补齐，KCP 仍缺。
 - **2026-11-26：P3 设计冻结。** ADR-0016 转为已接受：`quinn = "0.11.12"` + `rustls = "0.23"`、identity 私钥自签证书与 SPKI pin、一 QUIC 连接一双向流、`max_idle_timeout` 60 s、传输窗口 ≥ 应用层窗口、QUIC 池上限 16、0-RTT 关闭。实现顺序：控制连接 → 单数据连接 `Attach` → 池化 → TCP/UDP 目标与出口 PP → E2E。
 - **2026-11-27：P3 可用（Tokio + QUIC）。** `srcp-transport` 增加 `quic` feature 与统一的 `Listener`/`Stream` 枚举；服务端 `listen_quic`、启动期自签证书、共享端口 SNI 选证书、`cert gen` 命令；客户端 `transport=tcp|quic`、SPKI pin（支持公钥数组与 `insecure` 开发模式）；QUIC 业务帧明文（TLS 保护）、zstd 仍可用；数据连接池与 `auto` 扩缩复用 TCP 语义；TLS/首流失败计入统一限速；QUIC 池上限 16。E2E 增加 QUIC 控制 + 2 数据连接、TCP/UDP、出口 PP、服务端重启重连与双 identity 共享端口。2026-11-27 审计修复：单条坏连接不再阻塞 accept、TLS 握手 5 s 超时与单 IP 16 个并发握手、已封禁 IP 在 TLS 前拒绝、客户端共享 `QuicConnector` 使 session resumption 实际生效、服务端 `Session` 强制 16 条池上限、单 identity 端口支持自定义 SNI。已知差异：quinn 0.11 不暴露 QUIC 版本/session resumption 命中状态，日志不输出；服务端被 kill 后客户端要等 60 s 空闲超时才判死控制连接。KCP 属 P4。
+- **2026-11-28：P4 可用（Tokio + KCP）。** `srcp-transport` 增加 `kcp` feature 与共享 UDP mux：服务端/客户端各一个 socket，按 `(peer, conv)` 路由；控制连接与数据连接池共用客户端 socket；新会话只接受首个 `PUSH(sn=0)`，创建前执行预认证与全局/单 IP 容量检查；`KcpStream` 提供 AsyncRead/AsyncWrite，KCP 状态由独立会话任务持有。服务端支持 `listen_kcp`、同地址多 identity 合并、KCP/QUIC UDP 端口冲突校验、KCP 池上限 16；客户端支持 `transport=kcp`、`[client.kcp]`、单 socket 多数据连接。E2E 覆盖 KCP 控制 + 2 数据连接、TCP 4 MiB、UDP 1/1000/60000 B、出口 PP v2、服务端重启（90 s 空闲超时）与双 identity 共享 KCP 端口。已知限制：KCP 无 FIN，异常断连释放慢；无 FEC；`kcp` crate 不暴露 RTT/重传指标；Compio KCP 属 P6。
 - **2026-11-23：P1 收口。** 接收侧流/连接窗口校验、`buffer_bytes` 跨连接本地准入、`auto` 的 `scale_up_queue_bytes` 触发、控制连接指数退避重连与重新注册、数据连接按槽指数退避、握手/`Attach` 失败限速、TCP 流 300 s 空闲超时、`conn_id` 日志均已补齐；新增 `tests/e2e.sh` 覆盖 4 MiB 双向 echo、PROXY v2 与控制重连，并纳入 CI。仍缺指标/管理面，留待后续。
 
 ## 理由
@@ -47,4 +48,4 @@ Tokio 生态可快速交付核心能力（帧协议、PROXY、加密压缩、真
 - 后端在**编译期互斥**（ADR-0017）：P5/P6 是独立构建，不是同一二进制内的运行时开关；发布物按后端分两套，跨后端对比用两个进程。
 - Compio 侧 KCP（P6）仍是最大不确定性；连接池与 UDP 不改变这条关键路径。
 
-> 依赖与选型提醒（2026-11-20）：P2 的入口 PP 使用 `proxy-header`（运行时无关），不使用硬依赖 Tokio 的 `proxy-protocol-rs`；P4 的 `rust_tokio_kcp` 采用率较低，需适配层隔离并锁版本。
+> 依赖与选型提醒（2026-11-20，2026-11-28 修订）：P2 的入口 PP 使用 `proxy-header`（运行时无关），不使用硬依赖 Tokio 的 `proxy-protocol-rs`；P4 原计划的 `rust_tokio_kcp` 在 Windows 无法解包且不能按 conv 复用，已改为 `kcp = "=0.5.3"` sans-IO + 自建 mux（ADR-0020），需锁版本并在适配层隔离。

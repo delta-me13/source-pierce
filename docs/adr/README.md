@@ -7,7 +7,7 @@
 | 项 | 内容 |
 |---|---|
 | **项目** | 透源 · SourcePierce（缩写 `srcp`） |
-| **文档状态** | 0001–0019 均已接受（0016 于 2026-11-26 定稿 P3 参数，2026-11-27 记录 P3 实现） |
+| **文档状态** | 0001–0020 均已接受（0016 于 2026-11-26 定稿 P3 参数，2026-11-27 记录 P3 实现；0020 于 2026-11-28 定稿 P4 KCP） |
 | **范围** | 内网穿透小程序：多协议传输、PROXY protocol、真实 IP 透传、加密压缩、双运行时 |
 | **语言** | Rust（edition 2024，MSRV 1.100 起） |
 | **部署前提** | 公网服务端具有公网 IP；内网客户端处于 NAT 之后，主动外连 |
@@ -46,6 +46,7 @@
 | 2026-11-26 | P2 收尾：每流收/发/丢弃分因计数与隧道级周期统计；每会话 8 MiB 分片重组预算 | ADR-0013/0018、wire-v1、p0-usage |
 | 2026-11-26 | P3 设计冻结：quinn 0.11 + rustls 0.23、身份私钥自签证书 + SPKI pin、一连接一双向流、传输参数表、QUIC 池上限 16 | ADR-0016、0010、wire-v1 |
 | 2026-11-27 | P3 实现：Tokio + QUIC 控制/数据连接、`listen_quic`、SNI 选证书、SPKI pin（公钥数组/`insecure`）、TCP/UDP 目标与出口 PP、QUIC 池上限 16、TLS 失败限速、QUIC E2E | ADR-0016、0010、0017、wire-v1、p0-usage |
+| 2026-11-28 | P4 实现：`kcp 0.5.3` sans-IO + 自建 UDP mux、`listen_kcp`、单 socket 多 conv、预认证/容量、KCP/QUIC 端口冲突校验、KCP 池上限 16、KCP E2E | ADR-0020、0005、0010、0019、wire-v1、p0-usage |
 
 ## 索引
 
@@ -70,6 +71,7 @@
 | [0017](0017-sans-io-core.md) | 编译期选择后端与具体化 `TunnelStream`（修正 0003） | 已接受（cfg 单态化，运行时不切换） | 0003、0004 |
 | [0018](0018-udp-scope.md) | UDP 转发（v1 必选） | 已接受（P1 UDP v2 出口 PP） | 0005、0006、0012、0013、0015 |
 | [0019](0019-identity-token-namespace.md) | 服务端身份密钥、客户端 token 与 `user` 命名空间 | 已接受（2026-11-21 补 token_id 派生/入口模式/移除 allow_client） | 0011、0014、0016 |
+| [0020](0020-kcp-tokio-mux.md) | Tokio KCP：`kcp 0.5.3` sans-IO + 自建 UDP 复用 | 已接受 | 0005、0010、0011、0017、0019 |
 
 评审报告见 [docs/architecture/review-2026-11-19.md](../architecture/review-2026-11-19.md)；基线文档的 Crate 结构 / Feature 组织 / 配置示例见 [基线附录](../architecture/baseline-appendix.md)；帧与握手的字节布局见 [Wire Protocol v1 草案](../protocol/wire-v1.md)。
 

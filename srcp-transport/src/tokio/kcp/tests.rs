@@ -1,0 +1,160 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+
+use super::{KcpConnector, KcpListener, KcpOptions, KcpServerOptions};
+
+fn options() -> KcpOptions {
+    KcpOptions {
+        session_timeout: Duration::from_secs(30),
+        close_timeout: Duration::from_secs(2),
+        ..KcpOptions::default()
+    }
+}
+
+fn server_options() -> KcpServerOptions {
+    KcpServerOptions {
+        kcp: options(),
+        ..KcpServerOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn two_streams_share_one_endpoint() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut first, peer_first) = listener.accept().await.unwrap();
+        let (mut second, peer_second) = listener.accept().await.unwrap();
+        assert_eq!(peer_first, peer_second, "两个 conv 必须来自同一个 UDP 端点");
+
+        let mut buffer = [0u8; 5];
+        first.read_exact(&mut buffer).await.unwrap();
+        first.write_all(&buffer).await.unwrap();
+        first.flush().await.unwrap();
+
+        let mut buffer = [0u8; 5];
+        second.read_exact(&mut buffer).await.unwrap();
+        second.write_all(&buffer).await.unwrap();
+        second.flush().await.unwrap();
+        // 测试中保持监听器存活到客户端读完；生产环境由 run_control_listener 持续持有。
+        std::mem::forget(listener);
+    });
+
+    let connector = KcpConnector::new(address, options()).await.unwrap();
+    let mut first = connector.connect().unwrap();
+    let mut second = connector.connect().unwrap();
+    assert_ne!(first.conv(), second.conv());
+
+    first.write_all(b"alpha").await.unwrap();
+    first.flush().await.unwrap();
+    second.write_all(b"bravo").await.unwrap();
+    second.flush().await.unwrap();
+
+    let mut buffer = [0u8; 5];
+    first.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"alpha");
+    let mut buffer = [0u8; 5];
+    second.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"bravo");
+
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn admission_denies_before_accept() {
+    let deny: super::mux::Admit = Arc::new(|_| false);
+    let mut listener = KcpListener::bind_with_admission(
+        "127.0.0.1:0".parse().unwrap(),
+        server_options(),
+        Some(deny),
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let connector = KcpConnector::new(address, options()).await.unwrap();
+    let mut stream = connector.connect().unwrap();
+    let _ = stream.write_all(b"hello").await;
+
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "预认证拒绝后不应产生 accept"
+    );
+}
+
+#[tokio::test]
+async fn malformed_packet_does_not_break_listener() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(b"garbage", address).await.unwrap();
+    socket.send_to(&[0u8; 24], address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 4];
+        stream.read_exact(&mut buffer).await.unwrap();
+        stream.write_all(&buffer).await.unwrap();
+        stream.flush().await.unwrap();
+        std::mem::forget(listener);
+    });
+
+    let connector = KcpConnector::new(address, options()).await.unwrap();
+    let mut stream = connector.connect().unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buffer = [0u8; 4];
+    stream.read_exact(&mut buffer).await.unwrap();
+    assert_eq!(&buffer, b"ping");
+    timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn large_roundtrip_is_chunked() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    const SIZE: usize = 256 * 1024;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; SIZE];
+        stream.read_exact(&mut buffer).await.unwrap();
+        stream.write_all(&buffer).await.unwrap();
+        stream.flush().await.unwrap();
+        std::mem::forget(listener);
+    });
+
+    let connector = KcpConnector::new(address, options()).await.unwrap();
+    let mut stream = connector.connect().unwrap();
+    let payload: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
+    stream.write_all(&payload).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut received = vec![0u8; SIZE];
+    stream.read_exact(&mut received).await.unwrap();
+    assert_eq!(payload, received);
+
+    timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+}

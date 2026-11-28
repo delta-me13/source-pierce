@@ -11,7 +11,7 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 | 协议 | Tokio 后端 | Compio 后端 | 备注 |
 |---|---|---|---|
 | **TCP** | `tokio::net::TcpListener` + `proxy-protocol-rs` | `compio::net::TcpListener` | 两端均成熟 |
-| **KCP** | `rust_tokio_kcp`（开箱即用，自带 AES+FEC） | 无现成 crate，基于 sans-IO KCP + `compio::net::UdpSocket` 自定义驱动 | Compio 侧为主要工程成本 |
+| **KCP** | `kcp 0.5.3` sans-IO + 自建 UDP mux（见 ADR-0020；不用内置 AES/FEC） | 无现成 crate，基于同一 sans-IO 状态机 + `compio::net::UdpSocket` 自定义驱动 | Compio 侧为主要工程成本 |
 | **QUIC** | `quinn`（基于 `quinn-proto`） | `compio-quic`（基于 `quinn-proto`） | 双运行时支持最完整，共享协议核心 |
 
 ## 理由
@@ -26,7 +26,9 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 - 端口规划：TCP、KCP(UDP)、QUIC(UDP) 各占独立端口；安全组同时放行 TCP 与对应 UDP。
 - KCP 在公网 NAT 下需心跳/保活（UDP 空闲超时敏感）。
 
-> 依赖核实（2026-11-19）：`rust_tokio_kcp` 0.2.5 确实内置 AES-CFB 与 Reed-Solomon FEC，但其 AES 为**无认证**的 CFB 模式，不可替代应用层 AEAD（见 ADR-0008、ADR-0011）；该 crate 下载量仅数百，需锁版本并隔离适配层。详见评审报告 G-18。
+> 依赖核实（2026-11-19）：`rust_tokio_kcp` 0.2.5 确实内置 AES-CFB 与 Reed-Solomon FEC，但其 AES 为**无认证**的 CFB 模式，不可替代应用层 AEAD（见 ADR-0008、ADR-0011）。
+>
+> 2026-11-28 P4 修订：该 crate 在 Windows 上无法解包，且 session 表按 peer 地址索引、无法按 conv 复用；P4 改用 `kcp 0.5.3` sans-IO + 自建 mux，详见 ADR-0020。KCP 的 AES/FEC 不启用；弱网只依赖 KCP ARQ。
 >
 > 2026-11-20：TCP 入口的 PP 实现由 `proxy-protocol-rs` 改为 `proxy-header`（运行时无关，ADR-0015）；上表相应单元格按此理解。
 >

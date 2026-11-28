@@ -13,8 +13,8 @@ default = ["tcp"]
 
 # TCP 传输（P0 起可用）
 tcp = []
-# KCP 传输（P4 起接入）
-# kcp = []
+# KCP 传输（P4 起接入，仅 Tokio）
+kcp = ["dep:kcp", "dep:ring"]
 # QUIC 传输（P3 起接入，仅 Tokio）
 quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
 
@@ -25,13 +25,14 @@ compio-backend = ["dep:compio"]
 [dependencies]
 srcp-core = { workspace = true, optional = true }
 
-tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util", "sync"] }
+tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util", "sync", "time", "macros"] }
 compio = { workspace = true, optional = true, features = ["runtime", "net"] }
 
 quinn = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 x509-cert = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
+kcp = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen.workspace = true
