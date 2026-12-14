@@ -117,21 +117,25 @@ async fn run_session(
 
     let (seal, control_open) = cipher.split();
     let (control_tx, control_rx) = mpsc::channel(256);
+    let control_closed = Arc::new(AtomicBool::new(false));
+    let control_notify = Arc::new(Notify::new());
     let control = Arc::new(Connection {
         id: 0,
         tx: control_tx,
-        closed: Arc::new(AtomicBool::new(false)),
-        notify: Arc::new(Notify::new()),
+        closed: control_closed.clone(),
+        notify: control_notify.clone(),
         max_frame,
         draining: AtomicBool::new(false),
         active_streams: Arc::new(AtomicU32::new(0)),
-        pending_bytes: AtomicU64::new(0),
+        pending_bytes: Arc::new(AtomicU64::new(0)),
     });
     let _control_writer = srcp_transport::spawn_connection(writer_task(
         control_write,
         seal,
         control_rx,
-        control.clone(),
+        control_closed,
+        control_notify,
+        control.pending_bytes.clone(),
     ));
 
     let shutdown = Arc::new(Notify::new());
@@ -351,7 +355,9 @@ struct Connection {
     draining: AtomicBool,
     active_streams: Arc<AtomicU32>,
     /// 已入队但尚未交给写任务的 `Data` 字节数，用于 `auto` 扩容。
-    pending_bytes: AtomicU64,
+    /// 写任务通过 Arc 持有计数而不是整个 Connection，避免
+    /// “写任务 → Connection → tx → 通道吊住写任务”的自持环。
+    pending_bytes: Arc<AtomicU64>,
 }
 
 impl Connection {
@@ -431,15 +437,6 @@ impl Connection {
     fn pending_bytes(&self) -> u64 {
         self.pending_bytes.load(Ordering::Relaxed)
     }
-
-    fn take_pending(&self, message: &WriterMessage) {
-        if let WriterMessage::Frame(frame) = message
-            && frame.frame_type == FrameType::Data
-        {
-            self.pending_bytes
-                .fetch_sub(frame.payload.len() as u64, Ordering::Relaxed);
-        }
-    }
 }
 
 async fn write_message(
@@ -470,13 +467,15 @@ async fn writer_task(
     mut write: FramedWrite,
     mut seal: SessionWrite,
     mut rx: mpsc::Receiver<WriterMessage>,
-    connection: Arc<Connection>,
+    closed: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    pending: Arc<AtomicU64>,
 ) {
     loop {
         // 先排空已入队的帧（例如 GoAway），再真正关闭。
-        if connection.closed.load(Ordering::Relaxed) {
+        if closed.load(Ordering::Relaxed) {
             while let Ok(message) = rx.try_recv() {
-                connection.take_pending(&message);
+                take_pending(&pending, &message);
                 if !write_message(&mut write, &mut seal, message).await {
                     break;
                 }
@@ -484,11 +483,11 @@ async fn writer_task(
             break;
         }
         tokio::select! {
-            _ = connection.notify.notified() => {}
+            _ = notify.notified() => {}
             message = rx.recv() => {
                 match message {
                     Some(message) => {
-                        connection.take_pending(&message);
+                        take_pending(&pending, &message);
                         if !write_message(&mut write, &mut seal, message).await {
                             break;
                         }
@@ -498,9 +497,17 @@ async fn writer_task(
             }
         }
     }
-    connection.closed.store(true, Ordering::Relaxed);
-    connection.notify.notify_waiters();
+    closed.store(true, Ordering::Relaxed);
+    notify.notify_waiters();
     let _ = write.shutdown().await;
+}
+
+fn take_pending(pending: &AtomicU64, message: &WriterMessage) {
+    if let WriterMessage::Frame(frame) = message
+        && frame.frame_type == FrameType::Data
+    {
+        pending.fetch_sub(frame.payload.len() as u64, Ordering::Relaxed);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -633,9 +640,15 @@ async fn serve_inner(
                             );
                         }
                         let forced = connection.clone();
+                        let forced_shutdown = shutdown.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(35)).await;
-                            forced.shutdown();
+                            // 会话退出时不再需要补shutdown，避免任务吊住 Connection。
+                            tokio::select! {
+                                _ = forced_shutdown.notified() => {}
+                                _ = tokio::time::sleep(Duration::from_secs(35)) => {
+                                    forced.shutdown();
+                                }
+                            }
                         });
                         desired -= 1;
                         low_since = None;
@@ -669,6 +682,10 @@ async fn serve_inner(
     };
 
     shutdown.notify_waiters();
+    // 显式关闭所有连接：被 abort 的任务不会再执行自己的 shutdown 路径，
+    // 写任务依赖显式 shutdown 或 Connection 释放（tx 关闭）才能退出。
+    control.shutdown();
+    pool_state.shutdown_all();
     control_task.abort();
     pool.abort_all();
     outcome
@@ -764,7 +781,7 @@ async fn run_data_connection(
         max_frame: data_max,
         draining: AtomicBool::new(false),
         active_streams: active_streams.clone(),
-        pending_bytes: AtomicU64::new(0),
+        pending_bytes: Arc::new(AtomicU64::new(0)),
     });
     println!(
         "数据连接 conn={connection_id} 已建立，来自 {}",
@@ -774,7 +791,9 @@ async fn run_data_connection(
         data_write,
         data_seal,
         data_rx,
-        data_connection.clone(),
+        data_closed,
+        data_notify,
+        data_connection.pending_bytes.clone(),
     ));
 
     let attach = Attach {
@@ -785,6 +804,7 @@ async fn run_data_connection(
         .send(FrameType::Attach, 0, attach.encode().to_vec())
         .await
     {
+        data_connection.shutdown();
         bail!("发送 Attach 失败");
     }
     pool_state.register(data_connection.clone());
@@ -1011,6 +1031,20 @@ impl PoolState {
             .lock()
             .expect("connections 锁")
             .retain(|candidate| !Arc::ptr_eq(candidate, connection));
+    }
+
+    /// 会话退出时显式关闭所有在册连接，不依赖任务自身的收尾路径。
+    fn shutdown_all(&self) {
+        let connections: Vec<Arc<Connection>> = self
+            .connections
+            .lock()
+            .expect("connections 锁")
+            .iter()
+            .cloned()
+            .collect();
+        for connection in connections {
+            connection.shutdown();
+        }
     }
 
     fn max_active_streams(&self) -> u32 {
