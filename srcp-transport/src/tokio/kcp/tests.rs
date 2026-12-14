@@ -252,3 +252,120 @@ impl std::io::Write for Collector {
         Ok(())
     }
 }
+
+/// 生成一个携带数据的 KCP PUSH(sn=0) 包（无 socket，独立状态机）。
+fn push_packet(conv: u32, payload: &[u8]) -> Vec<u8> {
+    let collector = Collector::default();
+    let mut kcp = Kcp::new_stream(conv, collector.clone());
+    kcp.update(0).unwrap();
+    kcp.send(payload).unwrap();
+    kcp.flush().unwrap();
+    collector
+        .take()
+        .into_iter()
+        .next()
+        .expect("应产生一个数据报文")
+}
+
+/// P1-3：每 IP 会话计数 O(1)，会话关闭后计数释放。
+#[tokio::test]
+async fn per_ip_session_cap_is_enforced_and_released() {
+    let mut listener = KcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        KcpServerOptions {
+            kcp: options(),
+            max_sessions: 4,
+            max_sessions_per_ip: 2,
+            accept_backlog: 8,
+        },
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    // 同一 IP 的三个 conv，每 IP 上限 2：第三个被拒绝。
+    for conv in [111u32, 222, 333] {
+        socket
+            .send_to(&push_packet(conv, b"x"), address)
+            .await
+            .unwrap();
+    }
+    let (first, _) = listener.accept().await.unwrap();
+    let (second, _) = listener.accept().await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "第三个会话应被每 IP 上限拒绝"
+    );
+
+    // 关闭一个会话后计数释放，新 conv 可以接入。
+    drop(first);
+    let accepted = loop {
+        socket
+            .send_to(&push_packet(444, b"x"), address)
+            .await
+            .unwrap();
+        if let Ok(Ok((stream, _))) = timeout(Duration::from_millis(300), listener.accept()).await {
+            break stream;
+        }
+    };
+    drop(second);
+    drop(accepted);
+    std::mem::forget(listener);
+}
+
+/// P1-4：接收通道有界；慢读取者下背压生效且数据不丢。
+#[tokio::test]
+async fn receive_queue_stays_bounded_and_lossless() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    const SIZE: usize = 2 * 1024 * 1024;
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // 先不读：等待接收通道填满（背压生效）。
+        let bounded = timeout(Duration::from_secs(10), async {
+            loop {
+                if stream.data_queue_capacity() == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        // 再读完全部，验证不丢数据。
+        let mut received = Vec::with_capacity(SIZE);
+        let mut chunk = vec![0u8; 4096];
+        while received.len() < SIZE {
+            let n = timeout(Duration::from_secs(30), stream.read(&mut chunk))
+                .await
+                .expect("读取超时")
+                .expect("读取失败");
+            assert!(n > 0, "连接在数据读完前关闭");
+            received.extend_from_slice(&chunk[..n]);
+            if received.len().is_multiple_of(256 * 1024) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        std::mem::forget(listener);
+        (bounded, received)
+    });
+
+    let connector = KcpConnector::new(address, options()).await.unwrap();
+    let mut stream = connector.connect().unwrap();
+    let payload: Vec<u8> = (0..SIZE).map(|index| (index % 251) as u8).collect();
+    stream.write_all(&payload).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let (bounded, received) = timeout(Duration::from_secs(60), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(bounded, "慢读取者下接收通道应填满（背压生效）");
+    assert_eq!(payload, received, "背压下数据不得丢失或损坏");
+}

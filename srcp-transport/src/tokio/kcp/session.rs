@@ -19,6 +19,12 @@ const MAX_WRITE_SEGMENTS: usize = 120;
 const MAX_QUEUED_WRITE: usize = 1024 * 1024;
 /// 输入通道容量；满时丢包，由 KCP 重传恢复。
 const INPUT_QUEUE: usize = 256;
+/// 接收通道容量（P1-4）：满时暂停从 KCP 读取，数据留在 KCP 接收队列，
+/// 接收窗口收紧后对端自然限速，避免无界内存。
+const DATA_QUEUE: usize = 64;
+/// 等待发送的字节估算上限（`wait_snd × mtu`，P1-4）：超过时挂起写入，
+/// 数据留在应用层，避免 KCP 发送队列在对端停滞时无界增长。
+const MAX_SND_WAITING_BYTES: usize = 1024 * 1024;
 /// 每次从 KCP 读取的缓冲区大小。
 const RECV_CHUNK: usize = 16 * 1024;
 
@@ -82,9 +88,11 @@ pub(crate) struct KcpSession {
     command_tx: mpsc::UnboundedSender<Command>,
     input_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     command_rx: Mutex<Option<mpsc::UnboundedReceiver<Command>>>,
-    data_rx: Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>,
-    data_tx: mpsc::UnboundedSender<Vec<u8>>,
+    data_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
+    data_tx: mpsc::Sender<Vec<u8>>,
     queued: Arc<AtomicUsize>,
+    /// 当前等待发送的段数（`wait_snd` 快照，由 run 任务每轮更新）。
+    snd_waiting: AtomicUsize,
     write_waker: Arc<WakerSlot>,
     /// 读取侧唤醒槽：会话关闭时唤醒阻塞在 `poll_read` 上的读取者。
     read_waker: Arc<WakerSlot>,
@@ -104,7 +112,7 @@ impl KcpSession {
         options.validate()?;
         let (input_tx, input_rx) = mpsc::channel(INPUT_QUEUE);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let (data_tx, data_rx) = mpsc::channel(DATA_QUEUE);
         Ok(Arc::new(Self {
             conv,
             peer,
@@ -119,6 +127,7 @@ impl KcpSession {
             data_rx: Mutex::new(Some(data_rx)),
             data_tx,
             queued: Arc::new(AtomicUsize::new(0)),
+            snd_waiting: AtomicUsize::new(0),
             write_waker: Arc::new(WakerSlot::default()),
             read_waker: Arc::new(WakerSlot::default()),
             closed: AtomicBool::new(false),
@@ -140,8 +149,14 @@ impl KcpSession {
         }
     }
 
-    pub(crate) fn take_data_rx(&self) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+    pub(crate) fn take_data_rx(&self) -> Option<mpsc::Receiver<Vec<u8>>> {
         lock(&self.data_rx).take()
+    }
+
+    /// 接收通道当前可用槽位；0 表示接收侧背压已生效。
+    #[cfg(test)]
+    pub(crate) fn data_queue_capacity(&self) -> usize {
+        self.data_tx.capacity()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -174,7 +189,15 @@ impl KcpSession {
             .saturating_mul(MAX_WRITE_SEGMENTS)
             .max(1);
         let len = buf.len().min(limit);
-        if self.queued.load(Ordering::Relaxed) + len > MAX_QUEUED_WRITE {
+        // 两道闸门：命令通道积压 + KCP 内等待发送的段（P1-4 有界 snd_queue）。
+        // `wait_snd × mtu` 是字节上界估计，宁可保守。
+        let waiting_bytes = self
+            .snd_waiting
+            .load(Ordering::Relaxed)
+            .saturating_mul(self.options.mtu);
+        if self.queued.load(Ordering::Relaxed) + len > MAX_QUEUED_WRITE
+            || waiting_bytes + len > MAX_SND_WAITING_BYTES
+        {
             self.write_waker.register(cx);
             return Poll::Pending;
         }
@@ -231,6 +254,11 @@ impl KcpSession {
                 break;
             }
             self.pump_read(&mut kcp, &mut recv_buffer);
+            // 更新等待发送快照；下降时唤醒写入者（发送配额恢复）。
+            let waiting = kcp.wait_snd();
+            if waiting < self.snd_waiting.swap(waiting, Ordering::Relaxed) {
+                self.write_waker.wake();
+            }
 
             if kcp.is_dead_link() {
                 break;
@@ -310,13 +338,14 @@ impl KcpSession {
 
     fn pump_read(&self, kcp: &mut Kcp<PacketSink>, buffer: &mut Vec<u8>) {
         loop {
+            // 先预留再 recv：通道满时本轮停止读取，数据留在 KCP 接收队列，
+            // 接收窗口收紧后对端自然限速（P1-4 有界 data_tx）。
+            let Ok(permit) = self.data_tx.try_reserve() else {
+                return;
+            };
             match kcp.recv(buffer) {
                 Ok(0) => return,
-                Ok(n) => {
-                    if self.data_tx.send(buffer[..n].to_vec()).is_err() {
-                        return;
-                    }
-                }
+                Ok(n) => permit.send(buffer[..n].to_vec()),
                 Err(kcp::Error::UserBufTooSmall) => match kcp.peeksize() {
                     Ok(size) => buffer.resize(size.max(RECV_CHUNK), 0),
                     Err(_) => return,

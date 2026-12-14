@@ -35,6 +35,8 @@ pub(crate) struct KcpMux {
     options: KcpOptions,
     role: Role,
     sessions: Mutex<HashMap<(SocketAddr, u32), Arc<KcpSession>>>,
+    /// 每 IP 会话计数；容量检查 O(1)，不再扫描整表（P1-3）。
+    per_ip: Mutex<HashMap<IpAddr, usize>>,
     admit: Option<Admit>,
     max_sessions: usize,
     max_sessions_per_ip: usize,
@@ -61,6 +63,7 @@ impl KcpMux {
             options,
             role,
             sessions: Mutex::new(HashMap::new()),
+            per_ip: Mutex::new(HashMap::new()),
             admit,
             max_sessions: max_sessions.max(1),
             max_sessions_per_ip: max_sessions_per_ip.max(1),
@@ -134,10 +137,7 @@ impl KcpMux {
                 return;
             }
             let over_total = sessions.len() >= self.max_sessions;
-            let over_ip = sessions
-                .keys()
-                .filter(|(existing, _)| existing.ip() == peer.ip())
-                .count()
+            let over_ip = lock(&self.per_ip).get(&peer.ip()).copied().unwrap_or(0)
                 >= self.max_sessions_per_ip;
             if over_total || over_ip {
                 drop(sessions);
@@ -145,6 +145,7 @@ impl KcpMux {
                 return;
             }
             sessions.insert((peer, conv), session.clone());
+            *lock(&self.per_ip).entry(peer.ip()).or_insert(0) += 1;
         }
         session.spawn();
         // 触发创建的首包必须喂给会话：否则对端的首个数据段被丢弃，
@@ -164,11 +165,21 @@ impl KcpMux {
         if sessions.len() >= self.max_sessions {
             return true;
         }
-        sessions.keys().filter(|(peer, _)| peer.ip() == ip).count() >= self.max_sessions_per_ip
+        lock(&self.per_ip).get(&ip).copied().unwrap_or(0) >= self.max_sessions_per_ip
     }
 
     pub(crate) fn remove(&self, peer: SocketAddr, conv: u32) {
-        lock(&self.sessions).remove(&(peer, conv));
+        let mut sessions = lock(&self.sessions);
+        if sessions.remove(&(peer, conv)).is_none() {
+            return;
+        }
+        let mut per_ip = lock(&self.per_ip);
+        if let Some(count) = per_ip.get_mut(&peer.ip()) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                per_ip.remove(&peer.ip());
+            }
+        }
     }
 
     fn add_client(self: &Arc<Self>, peer: SocketAddr) -> io::Result<Arc<KcpSession>> {
@@ -192,6 +203,7 @@ impl KcpMux {
                 }
                 sessions.insert((peer, conv), session.clone());
             }
+            *lock(&self.per_ip).entry(peer.ip()).or_insert(0) += 1;
             session.spawn();
             return Ok(session);
         }

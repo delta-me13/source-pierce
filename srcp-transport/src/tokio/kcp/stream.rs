@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 
 use super::session::KcpSession;
 
@@ -23,7 +23,7 @@ pub struct KcpInfo {
 /// 一条 KCP 连接；控制连接与数据连接各一个 conv，可共用同一 UDP socket。
 pub struct KcpStream {
     session: Arc<KcpSession>,
-    recv_rx: UnboundedReceiver<Vec<u8>>,
+    recv_rx: Receiver<Vec<u8>>,
     buffer: Vec<u8>,
     position: usize,
 }
@@ -63,6 +63,12 @@ impl KcpStream {
     /// conv。
     pub fn conv(&self) -> u32 {
         self.session.conv
+    }
+
+    /// 接收通道当前可用槽位；测试用于断言背压生效。
+    #[cfg(test)]
+    pub(crate) fn data_queue_capacity(&self) -> usize {
+        self.session.data_queue_capacity()
     }
 }
 
