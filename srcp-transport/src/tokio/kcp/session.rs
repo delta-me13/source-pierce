@@ -86,6 +86,8 @@ pub(crate) struct KcpSession {
     data_tx: mpsc::UnboundedSender<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     write_waker: Arc<WakerSlot>,
+    /// 读取侧唤醒槽：会话关闭时唤醒阻塞在 `poll_read` 上的读取者。
+    read_waker: Arc<WakerSlot>,
     closed: AtomicBool,
     mux: Weak<KcpMux>,
 }
@@ -118,6 +120,7 @@ impl KcpSession {
             data_tx,
             queued: Arc::new(AtomicUsize::new(0)),
             write_waker: Arc::new(WakerSlot::default()),
+            read_waker: Arc::new(WakerSlot::default()),
             closed: AtomicBool::new(false),
             mux,
         }))
@@ -143,6 +146,14 @@ impl KcpSession {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// 登记读取者的唤醒器；`poll_read` 在查询接收通道前调用。
+    ///
+    /// 关闭路径（`finish`/`close_now`）只唤醒写侧不够：KCP 没有 FIN，
+    /// 阻塞在 `poll_recv` 上的读取者必须被显式唤醒才能观察到 EOF。
+    pub(crate) fn register_read_waker(&self, cx: &mut Context<'_>) {
+        self.read_waker.register(cx);
     }
 
     /// 收到一个属于本会话的 UDP 包。
@@ -192,6 +203,7 @@ impl KcpSession {
         self.closed.store(true, Ordering::Relaxed);
         let _ = self.command_tx.send(Command::CloseNow);
         self.write_waker.wake();
+        self.read_waker.wake();
     }
 
     async fn run(
@@ -317,6 +329,7 @@ impl KcpSession {
     fn finish(&self) {
         self.closed.store(true, Ordering::Relaxed);
         self.write_waker.wake();
+        self.read_waker.wake();
         if let Some(mux) = self.mux.upgrade() {
             mux.remove(self.peer, self.conv);
         }

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -157,4 +158,37 @@ async fn large_roundtrip_is_chunked() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// 回归：会话关闭必须唤醒阻塞的读取者并返回 EOF。
+///
+/// KCP 没有 FIN，`data_tx` 又由会话 Arc 持有，接收通道永远不会自行关闭；
+/// 若关闭路径不唤醒读侧，`poll_read` 会永久挂起（修复前的行为）。
+#[tokio::test]
+async fn closed_session_wakes_blocked_reader_with_eof() {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let address = socket.local_addr().unwrap();
+    let session = super::session::KcpSession::new(
+        424242,
+        address,
+        address,
+        socket.clone(),
+        options(),
+        Weak::new(),
+    )
+    .unwrap();
+    let mut stream = super::stream::KcpStream::new(session.clone());
+    session.spawn();
+
+    // 读取者先挂起在接收通道上，再关闭会话。
+    let reader = tokio::spawn(async move { stream.read(&mut [0u8; 4]).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    session.close_now();
+
+    let count = timeout(Duration::from_secs(5), reader)
+        .await
+        .expect("会话关闭必须唤醒阻塞的读取者")
+        .unwrap()
+        .expect("关闭后读取应返回 EOF 而非错误");
+    assert_eq!(count, 0, "关闭后应读到 EOF（0 字节）");
 }

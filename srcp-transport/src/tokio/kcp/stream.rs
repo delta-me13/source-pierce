@@ -80,6 +80,9 @@ impl AsyncRead for KcpStream {
             return Poll::Ready(Ok(()));
         }
 
+        // 先登记读唤醒再查询通道：会话关闭时 finish/close_now 会唤醒读取者，
+        // 配合下方 `Pending if closed` 分支返回 EOF（0 字节），避免永久挂起。
+        self.session.register_read_waker(cx);
         match self.recv_rx.poll_recv(cx) {
             Poll::Ready(Some(data)) => {
                 self.buffer = data;
