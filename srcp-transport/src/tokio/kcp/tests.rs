@@ -1,7 +1,7 @@
-use std::sync::Arc;
-use std::sync::Weak;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use kcp::{KCP_OVERHEAD, Kcp, get_sn};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -191,4 +191,64 @@ async fn closed_session_wakes_blocked_reader_with_eof() {
         .unwrap()
         .expect("关闭后读取应返回 EOF 而非错误");
     assert_eq!(count, 0, "关闭后应读到 EOF（0 字节）");
+}
+
+/// 回归：触发新会话创建的首包（PUSH sn=0）必须喂给会话。
+///
+/// 修复前该包被丢弃，对端首个数据段要等 KCP 重传才能到达；本测试用
+/// 独立 KCP 状态机只发一个包（没有重传），修复前服务端永远读不到数据。
+#[tokio::test]
+async fn first_packet_is_fed_to_new_session() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 模拟客户端：独立 KCP 状态机发出首个 PUSH(sn=0) 数据包。
+    let collector = Collector::default();
+    let mut kcp = Kcp::new_stream(9527, collector.clone());
+    kcp.update(0).unwrap();
+    kcp.send(b"ping").unwrap();
+    kcp.flush().unwrap();
+    let packet = collector
+        .take()
+        .into_iter()
+        .find(|packet| packet.len() > KCP_OVERHEAD && get_sn(packet) == 0)
+        .expect("应产生一个 PUSH(sn=0) 数据包");
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.send_to(&packet, address).await.unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 4];
+        stream.read_exact(&mut buffer).await.unwrap();
+        std::mem::forget(listener);
+        buffer
+    });
+    let buffer = timeout(Duration::from_secs(2), server)
+        .await
+        .expect("服务端必须立即从触发首包读到数据，而不是等待重传")
+        .unwrap();
+    assert_eq!(&buffer, b"ping");
+}
+
+#[derive(Default, Clone)]
+struct Collector(Arc<Mutex<Vec<Vec<u8>>>>);
+
+impl Collector {
+    fn take(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut *self.0.lock().expect("collector 锁"))
+    }
+}
+
+impl std::io::Write for Collector {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("collector 锁").push(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }

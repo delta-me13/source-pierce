@@ -147,6 +147,9 @@ impl KcpMux {
             sessions.insert((peer, conv), session.clone());
         }
         session.spawn();
+        // 触发创建的首包必须喂给会话：否则对端的首个数据段被丢弃，
+        // 要等 KCP 重传才能到达，握手与首包延迟一个 RTO（P1-5）。
+        session.input(packet);
 
         if let Role::Server { accept_tx } = &self.role
             && accept_tx.try_send((session.clone(), peer)).is_err()
