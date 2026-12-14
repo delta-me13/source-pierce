@@ -49,6 +49,9 @@ const MAX_FRAME: u32 = 64 * 1024;
 const MAX_PENDING_HANDSHAKES: usize = 1024;
 /// 单个 IP 同时进行握手的连接上限。
 const MAX_PENDING_PER_IP: u32 = 16;
+/// KCP 专用同时握手上限，与 TCP/QUIC 共享池独立：KCP 没有连接建立成本，
+/// 未认证会话洪泛不能耗尽共享配额（P0-1 止血版）。
+const KCP_MAX_PENDING_HANDSHAKES: usize = 256;
 /// 每个 IP 的失败令牌桶容量。
 const FAILURE_BURST: f64 = 10.0;
 /// 失败令牌恢复速率（每秒）。
@@ -392,7 +395,11 @@ enum AttachOutcome {
 /// 握手/Attach 失败限速与半开连接上限。
 struct Limiter {
     pending_total: Arc<Semaphore>,
+    /// KCP 专用握手槽池；与共享池独立计数与限额。
+    kcp_pending_total: Arc<Semaphore>,
     pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
+    /// KCP 专用的每 IP 握手计数。
+    kcp_pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
     failures: Mutex<HashMap<IpAddr, FailureState>>,
 }
 
@@ -405,12 +412,19 @@ struct FailureState {
 struct HandshakePermit {
     limiter: Arc<Limiter>,
     ip: IpAddr,
+    /// 是否占用 KCP 专用池；释放时按对应计数归还。
+    kcp: bool,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl Drop for HandshakePermit {
     fn drop(&mut self) {
-        let mut pending = self.limiter.pending_by_ip.lock().expect("pending_by_ip 锁");
+        let map = if self.kcp {
+            &self.limiter.kcp_pending_by_ip
+        } else {
+            &self.limiter.pending_by_ip
+        };
+        let mut pending = map.lock().expect("pending_by_ip 锁");
         if let Some(count) = pending.get_mut(&self.ip) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -424,32 +438,48 @@ impl Limiter {
     fn new() -> Self {
         Self {
             pending_total: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            kcp_pending_total: Arc::new(Semaphore::new(KCP_MAX_PENDING_HANDSHAKES)),
             pending_by_ip: Mutex::new(HashMap::new()),
+            kcp_pending_by_ip: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
         }
     }
 
     /// 尝试占用一个握手槽；返回 `None` 表示限速或半开连接已满。
-    fn begin_handshake(self: &Arc<Self>, ip: IpAddr) -> Option<HandshakePermit> {
+    ///
+    /// KCP 握手占用独立槽池与独立每 IP 计数（P0-1 止血版）：
+    /// KCP 洪泛不能耗尽 TCP/QUIC 的共享配额，反之亦然。
+    fn begin_handshake(self: &Arc<Self>, ip: IpAddr, kcp: bool) -> Option<HandshakePermit> {
         if self.is_blocked(ip) {
             return None;
         }
+        let total = if kcp {
+            &self.kcp_pending_total
+        } else {
+            &self.pending_total
+        };
+        let by_ip = if kcp {
+            &self.kcp_pending_by_ip
+        } else {
+            &self.pending_by_ip
+        };
         {
-            let mut pending = self.pending_by_ip.lock().expect("pending_by_ip 锁");
+            let mut pending = by_ip.lock().expect("pending_by_ip 锁");
             let count = pending.entry(ip).or_insert(0);
             if *count >= MAX_PENDING_PER_IP {
                 return None;
             }
             *count += 1;
         }
-        match self.pending_total.clone().try_acquire_owned() {
+        match total.clone().try_acquire_owned() {
             Ok(permit) => Some(HandshakePermit {
                 limiter: self.clone(),
                 ip,
+                kcp,
                 _permit: permit,
             }),
             Err(_) => {
-                let mut pending = self.pending_by_ip.lock().expect("pending_by_ip 锁");
+                let mut pending = by_ip.lock().expect("pending_by_ip 锁");
                 if let Some(count) = pending.get_mut(&ip) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -961,15 +991,27 @@ async fn handle_connection(
     let kcp = stream.kcp_info().cloned();
     let framed_transport = stream.transport();
     let mut framed = FramedStream::new(stream);
-    let Some(permit) = app.limiter.begin_handshake(peer.ip()) else {
+    // KCP 握手占用独立槽池（P0-1 止血版）：未认证洪泛不能耗尽共享配额。
+    let Some(permit) = app.limiter.begin_handshake(peer.ip(), kcp.is_some()) else {
         eprintln!("连接 {peer} 被握手限速拒绝");
         return Ok(());
     };
     let link = match server_handshake(&app, &mut framed, &allowed, framed_transport).await {
         Ok(value) => value,
-        Err(error) => {
-            app.limiter.record_failure(peer.ip());
-            send_handshake_error(&mut framed, &error).await;
+        Err(failure) => {
+            let HandshakeFailure {
+                error,
+                mac_verified,
+            } = failure;
+            // 错误帧单发：每条连接最多回应一个握手错误帧，且只在 MAC
+            // 验证之后的失败时回应。预认证失败不记账、不回应，防止
+            // UDP 源伪造下的封禁污染与放大回应（P0-2 止血版）。
+            if mac_verified {
+                app.limiter.record_failure(peer.ip());
+                send_handshake_error(&mut framed, &error).await;
+            } else {
+                eprintln!("连接 {peer} 握手预认证失败（不记账、不回应）：{error}");
+            }
             return Err(anyhow::anyhow!("握手失败：{error}"));
         }
     };
@@ -1082,45 +1124,78 @@ async fn handle_connection(
     }
 }
 
+/// 握手失败及其发生阶段。
+///
+/// 只有 MAC 验证阶段的失败才记账并回应错误帧；MAC 验证之前的一切失败
+/// （畸形帧、未知 identity/token、重放、超时等）不记账、不回应，防止
+/// UDP 源伪造下的封禁污染与放大回应。无状态 cookie 属于协议改动，
+/// 不在止血版范围内（P0-2 止血版）。
+struct HandshakeFailure {
+    error: Error,
+    mac_verified: bool,
+}
+
+impl HandshakeFailure {
+    fn pre_mac(error: Error) -> Self {
+        Self {
+            error,
+            mac_verified: false,
+        }
+    }
+
+    fn post_mac(error: Error) -> Self {
+        Self {
+            error,
+            mac_verified: true,
+        }
+    }
+}
+
 async fn server_handshake(
     app: &Arc<App>,
     framed: &mut FramedStream,
     allowed: &HashSet<[u8; 16]>,
     transport: Transport,
-) -> CoreResult<ServerLink> {
-    let hello_frame = read_handshake(framed).await?;
+) -> Result<ServerLink, HandshakeFailure> {
+    let hello_frame = read_handshake(framed)
+        .await
+        .map_err(HandshakeFailure::pre_mac)?;
     // 版本是 Hello 的前 2 字节；在解析完整 v1 布局之前先判断，
     // 才能对未来版本回版本无关的 HandshakeError{bad_version}。
     if hello_frame.payload().len() < 2 {
-        return Err(Error::Malformed("Hello 缺少版本字段"));
+        return Err(HandshakeFailure::pre_mac(Error::Malformed(
+            "Hello 缺少版本字段",
+        )));
     }
     let version = u16::from_be_bytes([hello_frame.payload()[0], hello_frame.payload()[1]]);
     if version != srcp_core::handshake::PROTOCOL_VERSION {
-        return Err(Error::UnsupportedVersion {
+        return Err(HandshakeFailure::pre_mac(Error::UnsupportedVersion {
             got: version,
             supported: srcp_core::handshake::PROTOCOL_VERSION,
-        });
+        }));
     }
-    let hello = decode_hello(&hello_frame)?;
+    let hello = decode_hello(&hello_frame).map_err(HandshakeFailure::pre_mac)?;
 
     if !allowed.contains(&hello.key_id) {
-        return Err(Error::UnknownIdentity);
+        return Err(HandshakeFailure::pre_mac(Error::UnknownIdentity));
     }
     let identity = app
         .identity_for(&hello.key_id)
-        .ok_or(Error::UnknownIdentity)?;
-    let token = app.token_for(&hello.token_id).ok_or(Error::UnknownToken)?;
+        .ok_or_else(|| HandshakeFailure::pre_mac(Error::UnknownIdentity))?;
+    let token = app
+        .token_for(&hello.token_id)
+        .ok_or_else(|| HandshakeFailure::pre_mac(Error::UnknownToken))?;
     if !token.enabled {
-        return Err(Error::UnknownToken);
+        return Err(HandshakeFailure::pre_mac(Error::UnknownToken));
     }
     if token.identity != identity.id {
-        return Err(Error::IdentityMismatch);
+        return Err(HandshakeFailure::pre_mac(Error::IdentityMismatch));
     }
     if app.check_replay(hello.token_id, hello.client_nonce) {
-        return Err(Error::HandshakeRejected {
+        return Err(HandshakeFailure::pre_mac(Error::HandshakeRejected {
             status: Status::BadMac,
             reason: "重复的 client_nonce".to_owned(),
-        });
+        }));
     }
 
     let mut handshake = ServerHandshake::new(ServerConfig {
@@ -1132,21 +1207,43 @@ async fn server_handshake(
         stream_window: app.config.stream_window,
         connection_window: app.config.connection_window,
         buffer_bytes: app.config.max_client_buffer_bytes,
-    })?;
+    })
+    .map_err(HandshakeFailure::pre_mac)?;
     let rng = SystemRandom::new();
-    let ack = handshake.accept(&hello_frame, &identity.key, &token.secret, &rng)?;
-    write_handshake(framed, &ack).await?;
+    // accept 的失败都是结构性检查（Hello 布局、版本、identity/token 匹配、
+    // 限额、套件）；客户端 MAC 只在 finish 中验证。
+    let ack = handshake
+        .accept(&hello_frame, &identity.key, &token.secret, &rng)
+        .map_err(HandshakeFailure::pre_mac)?;
+    write_handshake(framed, &ack)
+        .await
+        .map_err(HandshakeFailure::pre_mac)?;
 
-    let auth_frame = read_handshake(framed).await?;
-    let (auth_ack, mut established) = handshake.finish(&auth_frame)?;
-    write_handshake(framed, &auth_ack).await?;
+    let auth_frame = read_handshake(framed)
+        .await
+        .map_err(HandshakeFailure::pre_mac)?;
+    let (auth_ack, mut established) = handshake.finish(&auth_frame).map_err(|error| {
+        // 只有 MAC 验证本身（BadMac）算认证后失败；帧类型、解码等
+        // 仍属预认证。
+        if matches!(error, Error::BadMac) {
+            HandshakeFailure::post_mac(error)
+        } else {
+            HandshakeFailure::pre_mac(error)
+        }
+    })?;
+    write_handshake(framed, &auth_ack)
+        .await
+        .map_err(HandshakeFailure::pre_mac)?;
 
     let zstd = established.caps.has_zstd();
     let codec = match established.session_keys.take() {
         Some(keys) => {
-            SessionCodec::sealed(keys, false, established.suite, established.max_frame, zstd)?
+            SessionCodec::sealed(keys, false, established.suite, established.max_frame, zstd)
+                .map_err(HandshakeFailure::pre_mac)?
         }
-        None => SessionCodec::plain(established.max_frame, zstd)?,
+        None => {
+            SessionCodec::plain(established.max_frame, zstd).map_err(HandshakeFailure::pre_mac)?
+        }
     };
     Ok(ServerLink {
         token,
@@ -2928,10 +3025,10 @@ mod tests {
             limiter.record_failure(ip);
         }
         assert!(limiter.is_blocked(ip));
-        assert!(limiter.begin_handshake(ip).is_none());
+        assert!(limiter.begin_handshake(ip, false).is_none());
 
         let other: IpAddr = "198.51.100.8".parse().expect("IP");
-        assert!(limiter.begin_handshake(other).is_some());
+        assert!(limiter.begin_handshake(other, false).is_some());
     }
 
     #[test]
@@ -2940,11 +3037,54 @@ mod tests {
         let ip: IpAddr = "198.51.100.9".parse().expect("IP");
         let mut permits = Vec::new();
         for _ in 0..MAX_PENDING_PER_IP {
-            permits.push(limiter.begin_handshake(ip).expect("槽位"));
+            permits.push(limiter.begin_handshake(ip, false).expect("槽位"));
         }
-        assert!(limiter.begin_handshake(ip).is_none());
+        assert!(limiter.begin_handshake(ip, false).is_none());
         drop(permits);
-        assert!(limiter.begin_handshake(ip).is_some());
+        assert!(limiter.begin_handshake(ip, false).is_some());
+    }
+
+    /// P0-1 止血版：KCP 占用独立握手池，洪泛不能耗尽 TCP/QUIC 共享配额。
+    #[test]
+    fn kcp_handshakes_use_independent_pool() {
+        let limiter = Arc::new(Limiter::new());
+        let mut permits = Vec::new();
+        // 16 个 IP × 每 IP 16 个，正好填满 KCP 专用池。
+        for host in 0..16 {
+            let ip: IpAddr = format!("203.0.113.{host}").parse().expect("IP");
+            for _ in 0..MAX_PENDING_PER_IP {
+                permits.push(limiter.begin_handshake(ip, true).expect("KCP 槽位"));
+            }
+        }
+        let fresh: IpAddr = "198.51.100.1".parse().expect("IP");
+        assert!(
+            limiter.begin_handshake(fresh, true).is_none(),
+            "KCP 专用池满后应拒绝"
+        );
+        assert!(
+            limiter.begin_handshake(fresh, false).is_some(),
+            "共享池不应被 KCP 洪泛影响"
+        );
+        drop(permits);
+        assert!(limiter.begin_handshake(fresh, true).is_some());
+    }
+
+    /// P0-1 止血版：KCP 与共享池的每 IP 计数相互独立。
+    #[test]
+    fn kcp_and_shared_per_ip_quotas_are_separate() {
+        let limiter = Arc::new(Limiter::new());
+        let ip: IpAddr = "203.0.113.20".parse().expect("IP");
+        let mut kcp_permits = Vec::new();
+        for _ in 0..MAX_PENDING_PER_IP {
+            kcp_permits.push(limiter.begin_handshake(ip, true).expect("KCP 每 IP 槽位"));
+        }
+        assert!(limiter.begin_handshake(ip, true).is_none());
+        assert!(
+            limiter.begin_handshake(ip, false).is_some(),
+            "同 IP 的共享池配额不应被 KCP 占用"
+        );
+        drop(kcp_permits);
+        assert!(limiter.begin_handshake(ip, true).is_some());
     }
 
     #[test]
