@@ -702,11 +702,13 @@ impl DataConnection {
     }
 
     /// 校验并消耗接收窗口；流不存在、窗口不足都返回协议错误。
-    fn consume_receive(&self, stream_id: u32, amount: u32) -> CoreResult<()> {
+    /// 消费接收窗口。流不存在时返回 `Ok(false)`：迟到 Data（流已关闭/移除）
+    /// 或未知流丢弃、不记账，不因此杀死整条连接。
+    fn consume_receive(&self, stream_id: u32, amount: u32) -> CoreResult<bool> {
         let mut connection = self.recv_connection.lock().expect("recv_connection 锁");
         let mut streams = self.streams.lock().expect("streams 锁");
         let Some(slot) = streams.get_mut(&stream_id) else {
-            return Err(Error::InvalidStreamState("Data 指向不存在的流"));
+            return Ok(false);
         };
         if slot.proto != Proto::Tcp {
             return Err(Error::FrameNotAllowed(FrameType::Data));
@@ -716,7 +718,7 @@ impl DataConnection {
         }
         *connection -= amount;
         slot.recv_window -= amount;
-        Ok(())
+        Ok(true)
     }
 
     /// 本地写出后归还接收窗口，返回实际可以回填的 (流, 连接) 增量。
@@ -785,7 +787,8 @@ impl DataConnection {
     ) -> CoreResult<Option<Vec<u8>>> {
         let mut streams = self.streams.lock().expect("streams 锁");
         let Some(slot) = streams.get_mut(&stream_id) else {
-            return Err(Error::InvalidStreamState("Datagram 指向不存在的流"));
+            // 迟到 Datagram（流已关闭/移除）：丢弃；`Ok(None)` 表示无数据报可投递。
+            return Ok(None);
         };
         if slot.proto != Proto::Udp {
             return Err(Error::FrameNotAllowed(FrameType::Datagram));
@@ -1770,12 +1773,17 @@ async fn data_loop(
                     }
                     FrameType::Data => {
                         let stream_id = frame.stream_id();
-                        if let Err(error) = connection.consume_receive(
+                        match connection.consume_receive(
                             stream_id,
                             frame.payload().len() as u32,
                         ) {
-                            send_connection_goaway(connection, GoAwayCode::ProtocolError, &error.to_string());
-                            return Err(error);
+                            // 迟到 Data（流已关闭/移除）：丢弃，不因此杀死整条连接。
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(error) => {
+                                send_connection_goaway(connection, GoAwayCode::ProtocolError, &error.to_string());
+                                return Err(error);
+                            }
                         }
                         let lease =
                             connection.acquire_admission(frame.payload().len() as u32).await;
@@ -3134,7 +3142,26 @@ mod tests {
         assert_eq!(stream_grant, 256 * 1024);
         assert_eq!(connection_grant, 256 * 1024);
         assert_eq!(connection.restore_receive(stream_id, 1), (0, 0));
-        assert!(connection.consume_receive(stream_id + 1, 1).is_err());
+        // 迟到 Data 容忍：未知流返回 Ok(false)，丢弃且不记账。
+        assert!(
+            !connection
+                .consume_receive(stream_id + 1, 1)
+                .expect("未知流应容忍")
+        );
+    }
+
+    /// P2（迟到 Data 容忍）：未知流的 Data/Datagram 丢弃而非协议错误。
+    #[test]
+    fn late_frames_for_unknown_streams_are_tolerated() {
+        let connection = connection(1);
+        assert!(!connection.consume_receive(999, 1).expect("未知流应容忍"));
+        assert_eq!(
+            connection
+                .push_datagram(999, srcp_core::udp::datagram_flags(true, true), b"x")
+                .expect("未知流应容忍"),
+            None
+        );
+        assert_eq!(connection.reassembly_budget.used(), 0);
     }
 
     #[test]

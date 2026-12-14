@@ -379,6 +379,7 @@ u16 error_code
 - `FIN`：发送方不再发送 `Data`，仍可接收；单向生效。
 - 双方各自发出 `FIN` 后才回收 `stream_id`；`RST` 立即释放双向缓冲。
 - `stream_id` 永不复用；不再使用 `FIN_R/FIN_W`。
+- 回收后指向该 `stream_id` 的迟到 `Data`/`Datagram` 直接丢弃、不计协议错误（与迟到 `OpenAck` 忽略同语义）；协议不匹配的 `Data`/`Datagram`（如 TCP 流上的 `Datagram`）仍是协议错误。
 
 ## 6. 流控与状态机
 

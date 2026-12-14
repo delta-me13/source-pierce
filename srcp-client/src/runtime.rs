@@ -1142,11 +1142,13 @@ impl DataConnection {
             .map(|slot| slot.tx.clone())
     }
 
-    fn consume_receive(&self, stream_id: u32, amount: u32) -> CoreResult<()> {
+    /// 消费接收窗口。流不存在时返回 `Ok(false)`：迟到 Data（流已关闭/移除）
+    /// 或未知流丢弃、不记账，不因此杀死整条连接。
+    fn consume_receive(&self, stream_id: u32, amount: u32) -> CoreResult<bool> {
         let mut connection = self.recv_connection.lock().expect("recv_connection 锁");
         let mut streams = self.streams.lock().expect("streams 锁");
         let Some(slot) = streams.get_mut(&stream_id) else {
-            return Err(Error::InvalidStreamState("Data 指向不存在的流"));
+            return Ok(false);
         };
         if slot.proto != Proto::Tcp {
             return Err(Error::FrameNotAllowed(FrameType::Data));
@@ -1156,7 +1158,7 @@ impl DataConnection {
         }
         *connection -= amount;
         slot.recv_window -= amount;
-        Ok(())
+        Ok(true)
     }
 
     fn restore_receive(&self, stream_id: u32, amount: u32) -> (u32, u32) {
@@ -1214,7 +1216,8 @@ impl DataConnection {
     ) -> CoreResult<Option<Vec<u8>>> {
         let mut streams = self.streams.lock().expect("streams 锁");
         let Some(slot) = streams.get_mut(&stream_id) else {
-            return Err(Error::InvalidStreamState("Datagram 指向不存在的流"));
+            // 迟到 Datagram（流已关闭/移除）：丢弃；`Ok(None)` 表示无数据报可投递。
+            return Ok(None);
         };
         if slot.proto != Proto::Udp {
             return Err(Error::FrameNotAllowed(FrameType::Datagram));
@@ -1430,16 +1433,21 @@ async fn data_loop_inner(
                     }
                     FrameType::Data => {
                         let stream_id = frame.stream_id();
-                        if let Err(error) = data.consume_receive(
+                        match data.consume_receive(
                             stream_id,
                             frame.payload().len() as u32,
                         ) {
-                            send_connection_goaway(
-                                &connection,
-                                GoAwayCode::ProtocolError,
-                                &error.to_string(),
-                            );
-                            return Err(error.into());
+                            // 迟到 Data（流已关闭/移除）：丢弃，不因此杀死整条连接。
+                            Ok(false) => continue,
+                            Ok(true) => {}
+                            Err(error) => {
+                                send_connection_goaway(
+                                    &connection,
+                                    GoAwayCode::ProtocolError,
+                                    &error.to_string(),
+                                );
+                                return Err(error.into());
+                            }
                         }
                         let lease =
                             data.acquire_admission(frame.payload().len() as u32).await;

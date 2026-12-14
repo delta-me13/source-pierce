@@ -47,7 +47,7 @@
 | 2026-11-26 | P3 设计冻结：quinn 0.11 + rustls 0.23、身份私钥自签证书 + SPKI pin、一连接一双向流、传输参数表、QUIC 池上限 16 | ADR-0016、0010、wire-v1 |
 | 2026-11-27 | P3 实现：Tokio + QUIC 控制/数据连接、`listen_quic`、SNI 选证书、SPKI pin（公钥数组/`insecure`）、TCP/UDP 目标与出口 PP、QUIC 池上限 16、TLS 失败限速、QUIC E2E | ADR-0016、0010、0017、wire-v1、p0-usage |
 | 2026-11-28 | P4 实现：`kcp 0.5.3` sans-IO + 自建 UDP mux、`listen_kcp`、单 socket 多 conv、预认证/容量、KCP/QUIC 端口冲突校验、KCP 池上限 16、KCP E2E | ADR-0020、0005、0010、0019、wire-v1、p0-usage |
-| 2026-12-14 | P4 审计修复批次：KCP 会话关闭唤醒读取者、客户端写任务自持环拆除、KCP 独立握手配额 + 失败记账后移 + 错误帧单发（止血版）、新会话首包喂入、O(1) 每 IP 容量计数、有界 data_tx/snd_queue、KCP 无 CRC 文案更正 | ADR-0020、0010、wire-v1 |
+| 2026-12-14 | P4 审计修复批次：KCP 会话关闭唤醒读取者、客户端写任务自持环拆除、KCP 独立握手配额 + 失败记账后移 + 错误帧单发（止血版）、新会话首包喂入、O(1) 每 IP 容量计数、有界 data_tx/snd_queue、迟到 Data/Datagram 容忍（未知流丢弃不杀连接）、KCP 无 CRC 文案更正 | ADR-0020、0010、wire-v1 |
 
 ## 索引
 
