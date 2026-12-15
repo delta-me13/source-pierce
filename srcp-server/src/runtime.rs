@@ -58,6 +58,9 @@ const FAILURE_BURST: f64 = 10.0;
 const FAILURE_REFILL_PER_SEC: f64 = 1.0 / 6.0;
 /// 失败耗尽后的临时封禁时长。
 const FAILURE_BLOCK: Duration = Duration::from_secs(30);
+/// 优雅关闭的有界排空窗口：停止接受新连接并通知客户端后，给在途工作与
+/// GoAway 帧一个有限时间，避免无限等待或立即硬切。
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
 
 /// 启动服务端运行时。
 pub fn run(config: Config) -> Result<()> {
@@ -275,7 +278,11 @@ async fn serve(config: Config) -> Result<()> {
     }
 
     tokio::signal::ctrl_c().await.context("等待 Ctrl+C 失败")?;
-    println!("收到 Ctrl+C，停止服务端");
+    println!("收到 Ctrl+C，优雅关闭：停止接受新连接并通知客户端");
+    app.shutdown.notify_waiters();
+    notify_sessions_goaway(&app);
+    tokio::time::sleep(SHUTDOWN_DRAIN).await;
+    println!("服务端已停止");
     Ok(())
 }
 
@@ -289,6 +296,8 @@ struct App {
     next_session: AtomicU64,
     next_data_connection: AtomicU64,
     rng: SystemRandom,
+    /// 优雅关闭信号：Ctrl+C 时唤醒所有监听任务，停止接受新连接。
+    shutdown: Arc<Notify>,
 }
 
 impl App {
@@ -302,6 +311,7 @@ impl App {
             next_session: AtomicU64::new(1),
             next_data_connection: AtomicU64::new(1),
             rng,
+            shutdown: Arc::new(Notify::new()),
         }
     }
 
@@ -957,7 +967,11 @@ async fn run_control_listener(
     allowed: Arc<HashSet<[u8; 16]>>,
 ) {
     loop {
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = app.shutdown.notified() => break,
+        };
+        match accepted {
             Ok(stream) => {
                 let app = app.clone();
                 let allowed = allowed.clone();
@@ -1629,6 +1643,24 @@ fn send_connection_goaway(connection: &DataConnection, code: GoAwayCode, reason:
     }
 }
 
+/// 优雅关闭：向每个活跃会话的数据连接发送 `GoAway{normal}`，让客户端尽早
+/// 知晓服务端下线并按退避重连。best-effort：发送通道满时丢弃。
+fn notify_sessions_goaway(app: &App) {
+    let sessions: Vec<Arc<Session>> = app
+        .sessions
+        .lock()
+        .expect("sessions 锁")
+        .values()
+        .cloned()
+        .collect();
+    for session in sessions {
+        let connections = session.data.lock().expect("data 锁").connections.clone();
+        for connection in connections {
+            send_connection_goaway(&connection, GoAwayCode::Normal, "服务端优雅关闭");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_data(
     app: Arc<App>,
@@ -2194,6 +2226,7 @@ async fn run_udp_tunnel(
                     continue;
                 }
             },
+            _ = app.shutdown.notified() => break,
         };
         let (visitor, reply, dst_override, payload_start) = if ingress_pp {
             if !app.config.trusted_proxies.contains(visitor.ip()) {
@@ -2594,7 +2627,11 @@ async fn run_tunnel_listener(
 ) {
     let local = listener.local_addr().ok();
     loop {
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = app.shutdown.notified() => break,
+        };
+        match accepted {
             Ok((mut stream, peer)) => {
                 let Some(session) = app.session_for_client(&tunnel.client_id) else {
                     drop(stream);
@@ -3582,5 +3619,82 @@ mod tests {
             !app.limiter.is_blocked(post_mac_peer.ip()),
             "单次失败不应立即封禁"
         );
+    }
+
+    /// 优雅关闭（审计项 ②）：收到 shutdown 信号后，控制监听必须停止接受循环
+    /// 并让任务退出，不再接受新连接。
+    #[tokio::test]
+    async fn control_listener_stops_on_shutdown() {
+        let HandshakeFixture { app, allowed, .. } = handshake_app();
+        let tcp = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口");
+        let address = tcp.local_addr().expect("监听地址");
+        let task_app = app.clone();
+        let handle = tokio::spawn(async move {
+            run_control_listener(task_app, address, Listener::Tcp(tcp), allowed).await;
+        });
+        // 让监听任务进入 accept 循环并登记 shutdown 等待者，避免 notify 竞态。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        app.shutdown.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("控制监听应在 shutdown 后退出")
+            .expect("监听任务不应 panic");
+    }
+
+    /// 优雅关闭（审计项 ②）：`notify_sessions_goaway` 向每个活跃会话的数据连接
+    /// 发送 `GoAway{normal}`，让客户端尽早知晓服务端下线。
+    #[tokio::test]
+    async fn notify_sessions_goaway_sends_normal_to_data_connections() {
+        let HandshakeFixture { app, .. } = handshake_app();
+        let (tx, mut rx) = mpsc::channel(4);
+        let connection = Arc::new(DataConnection {
+            id: 1,
+            tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            next_stream: AtomicU32::new(0),
+            streams: Mutex::new(HashMap::new()),
+            max_frame: 16 * 1024,
+            stream_window: 256 * 1024,
+            connection_send: Mutex::new(8 * 1024 * 1024),
+            connection_max: MAX_CONNECTION_WINDOW,
+            window_notify: Notify::new(),
+            stream_notify: Notify::new(),
+            draining: AtomicBool::new(false),
+            recv_connection: Mutex::new(8 * 1024 * 1024),
+            connection_recv_initial: 8 * 1024 * 1024,
+            stream_recv_initial: 256 * 1024,
+            admission: Arc::new(Admission::new(32 * 1024 * 1024)),
+            admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(ReassemblyBudget::new(MAX_REASSEMBLY_BYTES)),
+            reassembly_dropped: AtomicU64::new(0),
+        });
+        let session = session(1);
+        assert!(matches!(
+            session.add_data(connection.clone()),
+            AttachOutcome::Ok
+        ));
+        app.sessions
+            .lock()
+            .expect("sessions 锁")
+            .insert(session.id, Arc::new(session));
+
+        notify_sessions_goaway(&app);
+
+        let outbound = rx.recv().await.expect("应收到 GoAway 帧");
+        match outbound {
+            Outbound::Frame {
+                frame_type,
+                payload,
+                ..
+            } => {
+                assert_eq!(frame_type, FrameType::GoAway);
+                let goaway = srcp_core::session::GoAway::decode(&payload).expect("解码 GoAway");
+                assert_eq!(goaway.code, GoAwayCode::Normal);
+            }
+            Outbound::Shutdown => panic!("优雅关闭应发 GoAway 帧而非 Shutdown"),
+        }
     }
 }
