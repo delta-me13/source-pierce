@@ -2189,4 +2189,76 @@ mod tests {
         let destination = "[2001:db8::7]:443".parse().expect("目的");
         assert!(normalize_destination(source, destination).is_none());
     }
+
+    fn connection(id: u64) -> Arc<DataConnection> {
+        let (tx, _rx) = mpsc::channel(1);
+        let conn = Arc::new(Connection {
+            id,
+            tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            max_frame: 16 * 1024,
+            draining: AtomicBool::new(false),
+            active_streams: Arc::new(AtomicU32::new(0)),
+            pending_bytes: Arc::new(AtomicU64::new(0)),
+        });
+        Arc::new(DataConnection {
+            connection: conn,
+            streams: Mutex::new(HashMap::new()),
+            stream_window: MAX_STREAM_WINDOW,
+            connection_send: Mutex::new(MAX_CONNECTION_WINDOW),
+            connection_max: MAX_CONNECTION_WINDOW,
+            window_notify: Notify::new(),
+            stats: Arc::new(PoolStats::default()),
+            active_streams: Arc::new(AtomicU32::new(0)),
+            recv_connection: Mutex::new(MAX_CONNECTION_WINDOW),
+            connection_recv_initial: MAX_CONNECTION_WINDOW,
+            stream_recv_initial: MAX_STREAM_WINDOW,
+            admission: Arc::new(Admission::new(32 * 1024 * 1024)),
+            admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(ReassemblyBudget::new(MAX_REASSEMBLY_BYTES)),
+            reassembly_dropped: AtomicU64::new(0),
+        })
+    }
+
+    /// P2（迟到 Data 容忍）客户端镜像：未知流与已移除流的 Data/Datagram
+    /// 丢弃而非协议错误，且不污染重组预算或活动流计数。
+    #[test]
+    fn late_frames_for_unknown_streams_are_tolerated() {
+        let connection = connection(1);
+        // 从未存在过的流：Data 容忍（Ok(false)），Datagram 容忍（Ok(None)）。
+        assert!(!connection.consume_receive(999, 1).expect("未知流应容忍"));
+        assert_eq!(
+            connection
+                .push_datagram(999, srcp_core::udp::datagram_flags(true, true), b"x")
+                .expect("未知流应容忍"),
+            None
+        );
+        assert_eq!(connection.reassembly_budget.used(), 0);
+
+        // 真实迟到场景：流被移除后，对端仍可能发来该流的帧。
+        let (tx, _rx) = mpsc::channel(1);
+        let tcp_stream = 7;
+        assert!(connection.insert_stream(tcp_stream, Proto::Tcp, tx));
+        connection.remove_stream(tcp_stream);
+        assert!(
+            !connection
+                .consume_receive(tcp_stream, 1)
+                .expect("已移除流的迟到 Data 应容忍")
+        );
+
+        let (tx, _rx) = mpsc::channel(1);
+        let udp_stream = 8;
+        assert!(connection.insert_stream(udp_stream, Proto::Udp, tx));
+        connection.remove_stream(udp_stream);
+        assert_eq!(
+            connection
+                .push_datagram(udp_stream, srcp_core::udp::datagram_flags(true, true), b"x")
+                .expect("已移除流的迟到 Datagram 应容忍"),
+            None
+        );
+        // 迟到帧不污染重组预算，也不计活动流。
+        assert_eq!(connection.reassembly_budget.used(), 0);
+        assert_eq!(connection.active_streams.load(Ordering::Relaxed), 0);
+    }
 }
