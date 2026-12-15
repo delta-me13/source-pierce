@@ -277,6 +277,7 @@ async fn per_ip_session_cap_is_enforced_and_released() {
             max_sessions: 4,
             max_sessions_per_ip: 2,
             accept_backlog: 8,
+            ..KcpServerOptions::default()
         },
     )
     .await
@@ -368,4 +369,116 @@ async fn receive_queue_stays_bounded_and_lossless() {
         .unwrap();
     assert!(bounded, "慢读取者下接收通道应填满（背压生效）");
     assert_eq!(payload, received, "背压下数据不得丢失或损坏");
+}
+
+fn cookie_server_options() -> KcpServerOptions {
+    KcpServerOptions {
+        kcp: options(),
+        cookie: true,
+        ..KcpServerOptions::default()
+    }
+}
+
+/// ADR-0021：cookie 门控下，伪造源（只发首包、不回显挑战）拿不到会话。
+///
+/// 服务端应向声称的源回一个 cmd=90 挑战包，但因对端无法回显，绝不建会话、
+/// 不进 accept、不分配缓冲——这是无状态 cookie 抗源伪造的核心收益。
+#[tokio::test]
+async fn cookie_gate_blocks_session_without_echo() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), cookie_server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 模拟伪造源：独立 KCP 状态机发出 PUSH(sn=0)，但不会回显挑战。
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&push_packet(7777, b"x"), address)
+        .await
+        .unwrap();
+
+    let mut buffer = vec![0u8; 128];
+    let (size, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+        .await
+        .expect("服务端应向声称的源回 cookie 挑战包（接收超时）")
+        .expect("挑战包接收失败");
+    assert!(size >= 6, "挑战包至少含头部");
+    assert_eq!(buffer[4], 90, "应回 cmd=90 cookie 挑战包");
+    assert_eq!(buffer[5], 1, "类型应为挑战");
+
+    // 伪造源不回显 → 服务端不建会话、不进 accept。
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "未回显 cookie 不应建会话"
+    );
+    std::mem::forget(listener);
+}
+
+/// ADR-0021：合法客户端完成挑战/回显后建会话，数据正常往返。
+///
+/// 客户端 `KcpConnector` 的 mux 会自动回显挑战；服务端验证通过后建会话，
+/// 客户端 KCP 重传的首包送达，会话建立并回显数据。建连增加约 1 个 RTO。
+#[tokio::test]
+async fn cookie_roundtrip_establishes_session_and_flows_data() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), cookie_server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _peer) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 5];
+        stream.read_exact(&mut buffer).await.unwrap();
+        stream.write_all(&buffer).await.unwrap();
+        stream.flush().await.unwrap();
+        std::mem::forget(listener);
+    });
+
+    let connector = KcpConnector::new(address, options()).await.unwrap();
+    let mut stream = connector.connect().unwrap();
+    stream.write_all(b"alpha").await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut buffer = [0u8; 5];
+    timeout(Duration::from_secs(10), stream.read_exact(&mut buffer))
+        .await
+        .expect("cookie 回显后会话应建立并送达数据")
+        .unwrap();
+    assert_eq!(&buffer, b"alpha");
+
+    timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// ADR-0021：cookie 关闭时维持止血版行为——首包即建会话（无挑战往返）。
+#[tokio::test]
+async fn cookie_disabled_creates_session_on_first_packet() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 独立 KCP 状态机发出 PUSH(sn=0)；cookie 关闭时无需回显即建会话。
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&push_packet(8888, b"ping"), address)
+        .await
+        .unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 4];
+        stream.read_exact(&mut buffer).await.unwrap();
+        std::mem::forget(listener);
+        buffer
+    });
+    let buffer = timeout(Duration::from_secs(5), server)
+        .await
+        .expect("cookie 关闭时首包应直接建会话")
+        .unwrap();
+    assert_eq!(&buffer, b"ping");
 }

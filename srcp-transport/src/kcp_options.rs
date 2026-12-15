@@ -111,6 +111,13 @@ pub struct KcpServerOptions {
     pub max_sessions_per_ip: usize,
     /// accept 队列容量。
     pub accept_backlog: usize,
+    /// 是否启用无状态 cookie 可达性预认证（ADR-0021）。
+    ///
+    /// 传输层默认**关闭**（opt-in）；服务端配置默认开启。关闭时维持止血版行为
+    /// （首包即建会话），开启时首包只回 cookie 挑战、验证通过后才建会话。
+    pub cookie: bool,
+    /// cookie 有效期；仅在 `cookie` 开启时使用。
+    pub cookie_ttl: Duration,
 }
 
 impl Default for KcpServerOptions {
@@ -120,6 +127,8 @@ impl Default for KcpServerOptions {
             max_sessions: 4096,
             max_sessions_per_ip: 64,
             accept_backlog: 256,
+            cookie: false,
+            cookie_ttl: Duration::from_secs(30),
         }
     }
 }

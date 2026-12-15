@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use kcp::{KCP_OVERHEAD, get_conv, get_sn};
 use ring::rand::{SecureRandom, SystemRandom};
+use srcp_core::crypto::{COOKIE_BLOB_LEN, CookieSealer};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -18,6 +19,22 @@ use super::{KcpOptions, KcpServerOptions, lock};
 /// KCP `PUSH` 命令。
 const KCP_CMD_PUSH: u8 = 81;
 
+/// mux 级 cookie 包命令（ADR-0021）。KCP 状态机只认 81..=84，其余命令会被
+/// `Error::UnsupportedCmd` 拒绝；两端 mux 在喂给会话前先识别 cmd=90，因此
+/// cookie 包不会进入 KCP 状态机。复用 KCP 头布局：conv 仍在偏移 0（LE），
+/// `get_conv` 可用。
+const COOKIE_CMD: u8 = 90;
+/// cookie 包类型：服务端挑战。
+const COOKIE_CHALLENGE: u8 = 1;
+/// cookie 包类型：客户端回显。
+const COOKIE_RETRY: u8 = 2;
+/// cookie 密钥轮换周期（惰性触发于 `seal`）。
+const COOKIE_ROTATION: Duration = Duration::from_secs(300);
+/// cookie 包头部：conv(4) + cmd(1) + kind(1)。
+const COOKIE_HEADER_LEN: usize = 6;
+/// cookie 包总长：头部 + 密封 blob。
+const COOKIE_PACKET_LEN: usize = COOKIE_HEADER_LEN + COOKIE_BLOB_LEN;
+
 /// 预认证回调：返回 false 时在创建会话前丢弃该包。
 pub type Admit = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
@@ -26,6 +43,38 @@ enum Role {
     Server {
         accept_tx: mpsc::Sender<(Arc<KcpSession>, SocketAddr)>,
     },
+}
+
+/// 服务端 cookie 门控配置（ADR-0021）；客户端只回显挑战、不启用。
+#[derive(Clone, Copy)]
+struct CookieGate {
+    /// 是否启用无状态 cookie 可达性预认证。
+    enabled: bool,
+    /// cookie 有效期。
+    ttl: Duration,
+}
+
+/// 把 `SocketAddr` 序列化成绑定字节（family + IP + 端口），供 cookie 密封使用。
+/// 固定 19 字节：`family(1) ‖ ip(16，v4 占前 4 字节) ‖ port(2, BE)`。
+fn addr_binding(addr: SocketAddr) -> [u8; 19] {
+    let mut out = [0u8; 19];
+    out[0] = if addr.is_ipv4() { 4 } else { 6 };
+    match addr.ip() {
+        IpAddr::V4(v4) => out[1..5].copy_from_slice(&v4.octets()),
+        IpAddr::V6(v6) => out[1..17].copy_from_slice(&v6.octets()),
+    }
+    out[17..19].copy_from_slice(&addr.port().to_be_bytes());
+    out
+}
+
+/// 构造 mux 级 cookie 包：conv(LE) + cmd=90 + kind + blob。
+fn build_cookie_packet(conv: u32, kind: u8, blob: &[u8; COOKIE_BLOB_LEN]) -> Vec<u8> {
+    let mut packet = vec![0u8; COOKIE_PACKET_LEN];
+    packet[..4].copy_from_slice(&conv.to_le_bytes());
+    packet[4] = COOKIE_CMD;
+    packet[5] = kind;
+    packet[COOKIE_HEADER_LEN..].copy_from_slice(blob);
+    packet
 }
 
 /// 一个 UDP socket 上的 KCP 会话复用器。
@@ -44,6 +93,8 @@ pub(crate) struct KcpMux {
     rng: SystemRandom,
     last_capacity_log: AtomicU64,
     recv_task: Mutex<Option<JoinHandle<()>>>,
+    /// 服务端 cookie 密封器；`None` 表示未启用（止血版行为）。
+    cookie: Option<CookieSealer>,
 }
 
 impl KcpMux {
@@ -54,9 +105,16 @@ impl KcpMux {
         admit: Option<Admit>,
         max_sessions: usize,
         max_sessions_per_ip: usize,
+        cookie: CookieGate,
     ) -> io::Result<Arc<Self>> {
         options.validate()?;
         let local = socket.local_addr()?;
+        // 仅服务端在启用 cookie 时构造密封器；客户端只回显挑战、无需密钥。
+        let cookie_sealer = if matches!(role, Role::Server { .. }) && cookie.enabled {
+            Some(CookieSealer::generate(cookie.ttl, COOKIE_ROTATION))
+        } else {
+            None
+        };
         let mux = Arc::new(Self {
             socket: socket.clone(),
             local,
@@ -71,6 +129,7 @@ impl KcpMux {
             rng: SystemRandom::new(),
             last_capacity_log: AtomicU64::new(0),
             recv_task: Mutex::new(None),
+            cookie: cookie_sealer,
         });
         let weak = Arc::downgrade(&mux);
         let task = tokio::spawn(recv_loop(weak, socket));
@@ -78,25 +137,97 @@ impl KcpMux {
         Ok(mux)
     }
 
-    fn handle_datagram(self: &Arc<Self>, peer: SocketAddr, packet: &[u8]) {
+    /// 处理一个入站数据报。返回 `Some(packet)` 表示需要回送一个 mux 级 cookie
+    /// 包（挑战或回显），由 `recv_loop` 发回同一 peer。
+    fn handle_datagram(self: &Arc<Self>, peer: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
         if packet.len() < KCP_OVERHEAD {
-            return;
+            return None;
         }
         let conv = get_conv(packet);
 
+        // mux 级 cookie 包优先识别：先于会话路由与 KCP 状态机，避免把 cmd=90
+        // 喂给会话（KCP 会以 UnsupportedCmd 拒绝）。
+        if packet[4] == COOKIE_CMD {
+            return self.handle_cookie_packet(peer, conv, packet);
+        }
+
         if let Some(session) = lock(&self.sessions).get(&(peer, conv)).cloned() {
             session.input(packet);
-            return;
+            return None;
         }
 
         if !matches!(self.role, Role::Server { .. }) {
-            return;
+            return None;
         }
         // 新会话只接受首个 PUSH(sn=0)。这样服务端重启后，旧连接的中段
         // 包（sn>0）不会反复重建会话，也不会把重传噪声计入握手失败。
         if packet.len() <= KCP_OVERHEAD || get_sn(packet) != 0 || packet[4] != KCP_CMD_PUSH {
-            return;
+            return None;
         }
+
+        // cookie 门控（ADR-0021）：启用时首包只回挑战、不建会话、不分配缓冲；
+        // 客户端回显并验证通过后才建会话。伪造源收不到挑战、无法回显，拿不到会话。
+        if let Some(sealer) = &self.cookie {
+            return Some(self.build_challenge(peer, conv, sealer));
+        }
+
+        self.create_session(peer, conv, Some(packet));
+        None
+    }
+
+    /// 处理 mux 级 cookie 包：挑战回显（客户端）、回显验证建会话（服务端）。
+    fn handle_cookie_packet(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+        conv: u32,
+        packet: &[u8],
+    ) -> Option<Vec<u8>> {
+        if packet.len() < COOKIE_PACKET_LEN {
+            return None;
+        }
+        let kind = packet[5];
+        let blob: &[u8; COOKIE_BLOB_LEN] = packet[COOKIE_HEADER_LEN..COOKIE_PACKET_LEN]
+            .try_into()
+            .expect("cookie 包长度已校验");
+        match kind {
+            COOKIE_CHALLENGE => {
+                // 客户端：原样回显 cookie，无需密钥、无需存储。
+                Some(build_cookie_packet(conv, COOKIE_RETRY, blob))
+            }
+            COOKIE_RETRY => {
+                // 服务端：验证 cookie 通过后才建会话。回显包不携带 PUSH 数据，
+                // 首个数据段由客户端 KCP 在无 ACK 时重传送达（建连 +~1 RTO）。
+                let Some(sealer) = &self.cookie else {
+                    return None;
+                };
+                let binding = addr_binding(peer);
+                if sealer
+                    .verify(blob, &binding, conv, super::now_millis_u64())
+                    .is_err()
+                {
+                    // 验证失败/过期：丢弃。客户端 KCP 会重传首包触发重新挑战，自愈。
+                    return None;
+                }
+                self.create_session(peer, conv, None);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// 用当前密钥签发挑战并构造回送包。
+    fn build_challenge(&self, peer: SocketAddr, conv: u32, sealer: &CookieSealer) -> Vec<u8> {
+        let binding = addr_binding(peer);
+        let issued_at = super::now_millis_u64();
+        let blob = sealer.seal(&binding, conv, issued_at);
+        build_cookie_packet(conv, COOKIE_CHALLENGE, &blob)
+    }
+
+    /// 预认证 + 容量检查通过后创建会话并入 accept 队列。
+    ///
+    /// `feed` 为触发创建的包（PUSH 分支传入，P1-5）；cookie 回显分支传 `None`，
+    /// 首个数据段等待 KCP 重传送达。
+    fn create_session(self: &Arc<Self>, peer: SocketAddr, conv: u32, feed: Option<&[u8]>) {
         if let Some(admit) = &self.admit
             && !admit(peer.ip())
         {
@@ -148,9 +279,11 @@ impl KcpMux {
             *lock(&self.per_ip).entry(peer.ip()).or_insert(0) += 1;
         }
         session.spawn();
-        // 触发创建的首包必须喂给会话：否则对端的首个数据段被丢弃，
-        // 要等 KCP 重传才能到达，握手与首包延迟一个 RTO（P1-5）。
-        session.input(packet);
+        if let Some(packet) = feed {
+            // 触发创建的首包必须喂给会话：否则对端的首个数据段被丢弃，
+            // 要等 KCP 重传才能到达，握手与首包延迟一个 RTO（P1-5）。
+            session.input(packet);
+        }
 
         if let Role::Server { accept_tx } = &self.role
             && accept_tx.try_send((session.clone(), peer)).is_err()
@@ -256,7 +389,13 @@ async fn recv_loop(weak: Weak<KcpMux>, socket: Arc<UdpSocket>) {
                 let Some(mux) = weak.upgrade() else {
                     break;
                 };
-                mux.handle_datagram(peer, &buffer[..size]);
+                if let Some(outgoing) = mux.handle_datagram(peer, &buffer[..size]) {
+                    // 回送 cookie 包到同一 peer。UDP 小报文发送不阻塞；失败时丢弃，
+                    // 客户端 KCP 重传首包 + 服务端重新挑战可自愈。
+                    if let Err(error) = socket.send_to(&outgoing, peer).await {
+                        eprintln!("KCP cookie 包发送失败 peer={peer}：{error}");
+                    }
+                }
             }
             Err(error)
                 if matches!(
@@ -291,7 +430,20 @@ impl KcpConnector {
             "[::]:0"
         };
         let socket = UdpSocket::bind(bind).await?;
-        let mux = KcpMux::start(Arc::new(socket), options, Role::Client, None, 4096, 64).await?;
+        // 客户端不启用 cookie 门控（只回显服务端挑战），传 false。
+        let mux = KcpMux::start(
+            Arc::new(socket),
+            options,
+            Role::Client,
+            None,
+            4096,
+            64,
+            CookieGate {
+                enabled: false,
+                ttl: Duration::from_secs(30),
+            },
+        )
+        .await?;
         Ok(Self { mux, peer })
     }
 
@@ -336,6 +488,10 @@ impl KcpListener {
             admit,
             options.max_sessions,
             options.max_sessions_per_ip,
+            CookieGate {
+                enabled: options.cookie,
+                ttl: options.cookie_ttl,
+            },
         )
         .await?;
         Ok(Self { mux, accept_rx })
