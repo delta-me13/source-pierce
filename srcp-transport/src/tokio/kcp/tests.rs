@@ -704,3 +704,179 @@ async fn ip_banned_after_challenge_denies_valid_cookie_retry() {
     assert_eq!(listener.session_count(), 1, "会话表应只剩对照组会话");
     std::mem::forget(listener);
 }
+
+/// 审计缺口 1：mux 级 cookie TTL 到期自愈闭环（ADR-0021 Q4）。
+///
+/// 过期回显被拒（不建会话）；客户端重传首包触发重新挑战，回显新 cookie 后
+/// 正常建会话——自愈闭环无需服务端记录重试次数（保持无状态）。
+#[tokio::test]
+async fn expired_cookie_retry_triggers_rechallenge_and_self_heals() {
+    let mut listener = KcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        KcpServerOptions {
+            kcp: options(),
+            cookie: true,
+            cookie_ttl: Duration::from_secs(1),
+            ..KcpServerOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 首包 → 挑战（TTL 1 s）。
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&push_packet(7101, b"x"), address)
+        .await
+        .unwrap();
+    let mut buffer = vec![0u8; 128];
+    let (size, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+        .await
+        .expect("应收到 cookie 挑战")
+        .expect("挑战包接收失败");
+    assert_eq!(buffer[4], 90, "应回 cmd=90 cookie 挑战包");
+
+    // TTL 到期后回显过期 cookie → 应被拒、不建会话。
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    buffer[5] = 2;
+    socket.send_to(&buffer[..size], address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "过期 cookie 回显不应建会话"
+    );
+
+    // 客户端重传首包 → 服务端重新挑战 → 回显新挑战 → 建会话。
+    socket
+        .send_to(&push_packet(7101, b"x"), address)
+        .await
+        .unwrap();
+    let (size2, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+        .await
+        .expect("重传应触发重新挑战")
+        .expect("挑战包接收失败");
+    assert_eq!(buffer[4], 90, "重新挑战应为 cmd=90");
+    assert_eq!(buffer[5], 1, "类型应为挑战");
+    buffer[5] = 2;
+    socket.send_to(&buffer[..size2], address).await.unwrap();
+    let (_stream, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("重新挑战并回显后应建会话（自愈闭环）")
+        .unwrap();
+    std::mem::forget(listener);
+}
+
+/// 审计缺口 2：挑战-回显跨越密钥轮换边界仍建会话（ADR-0021 Q3 窗口）。
+///
+/// 挑战 A 密封后，挑战 B 触发轮换（A 的密钥降为上一把）；回显 A 用上一把
+/// 密钥在窗口内仍可验证，B 用当前密钥验证——两条会话都建立。
+#[tokio::test]
+async fn cookie_retry_across_key_rotation_still_valid() {
+    let mut listener = KcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        KcpServerOptions {
+            kcp: options(),
+            cookie: true,
+            cookie_ttl: Duration::from_secs(30),
+            cookie_rotation: Duration::from_millis(200),
+            ..KcpServerOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 连接 A：首包 → 挑战 A（首签只锚定基线，当前密钥 K0）。
+    let socket_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket_a
+        .send_to(&push_packet(8101, b"x"), address)
+        .await
+        .unwrap();
+    let mut buffer_a = vec![0u8; 128];
+    let (size_a, _) = timeout(Duration::from_secs(2), socket_a.recv_from(&mut buffer_a))
+        .await
+        .expect("应收到挑战 A")
+        .expect("挑战包接收失败");
+    assert_eq!(buffer_a[4], 90, "应回 cmd=90 cookie 挑战包");
+
+    // 轮换周期到期后，连接 B 首包触发第二次 seal → 轮换（K0 → previous）。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let socket_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket_b
+        .send_to(&push_packet(8102, b"y"), address)
+        .await
+        .unwrap();
+    let mut buffer_b = vec![0u8; 128];
+    let (size_b, _) = timeout(Duration::from_secs(2), socket_b.recv_from(&mut buffer_b))
+        .await
+        .expect("应收到挑战 B")
+        .expect("挑战包接收失败");
+    assert_eq!(buffer_b[4], 90, "应回 cmd=90 cookie 挑战包");
+
+    // 回显 A（K0 密封）：窗口内用上一把密钥可验证 → 建会话。
+    buffer_a[5] = 2;
+    socket_a
+        .send_to(&buffer_a[..size_a], address)
+        .await
+        .unwrap();
+    // 回显 B（K1 密封）：当前密钥 → 建会话。
+    buffer_b[5] = 2;
+    socket_b
+        .send_to(&buffer_b[..size_b], address)
+        .await
+        .unwrap();
+
+    let (first, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("挑战 A 回显应建会话（上一把密钥窗口）")
+        .unwrap();
+    let (second, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("挑战 B 回显应建会话（当前密钥）")
+        .unwrap();
+    drop(first);
+    drop(second);
+    std::mem::forget(listener);
+}
+
+/// 审计缺口 3：mux 级垃圾 blob retry（BadMac）与非法 kind 均静默丢弃。
+///
+/// kind=2 + 全零 blob（issued_at=0 超 TTL；即便在 TTL 内 HMAC 也不通过）被拒
+/// 且不建会话；kind≥3 直接丢弃。两者都不回包、不入 accept。
+#[tokio::test]
+async fn garbage_cookie_blob_and_invalid_kind_are_dropped() {
+    let mut listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), cookie_server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // kind=2 + 全零 blob：TTL 检查先拒绝，HMAC 亦不通过。
+    socket
+        .send_to(&forged_cookie_packet(9101, 2), address)
+        .await
+        .unwrap();
+    // 非法 kind=3：直接丢弃。
+    socket
+        .send_to(&forged_cookie_packet(9102, 3), address)
+        .await
+        .unwrap();
+
+    let mut buffer = vec![0u8; 128];
+    assert!(
+        timeout(Duration::from_millis(500), socket.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "垃圾 blob 与非法 kind 都不应回包"
+    );
+    assert!(
+        timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "垃圾 blob 与非法 kind 不应建会话"
+    );
+    std::mem::forget(listener);
+}
