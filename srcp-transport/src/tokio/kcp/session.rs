@@ -4,14 +4,14 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kcp::Kcp;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use super::mux::KcpMux;
-use super::{KcpOptions, lock, now_millis, now_millis_u64};
+use super::{KcpOptions, lock, now_millis};
 
 /// 单次写入上限，避免 `Kcp::send` 因超过接收窗口而报错。
 const MAX_WRITE_SEGMENTS: usize = 120;
@@ -240,8 +240,10 @@ impl KcpSession {
         mut command_rx: mpsc::UnboundedReceiver<Command>,
     ) {
         let mut closing = false;
-        let mut close_deadline: Option<u64> = None;
-        let mut last_rx = now_millis_u64();
+        let mut close_deadline: Option<Instant> = None;
+        // 会话超时与排空截止用单调时钟（审计 L-4）：墙钟跳变（如 NTP 前跳）
+        // 不会批量误杀会话。
+        let mut last_rx = Instant::now();
         let mut recv_buffer = vec![0u8; RECV_CHUNK];
 
         loop {
@@ -270,17 +272,16 @@ impl KcpSession {
             if self.closed.load(Ordering::Relaxed) {
                 break;
             }
-            let now64 = now_millis_u64();
-            if now64.saturating_sub(last_rx) > self.options.session_timeout.as_millis() as u64 {
+            if last_rx.elapsed() > self.options.session_timeout {
                 break;
             }
             if closing {
                 if kcp.wait_snd() == 0 {
                     break;
                 }
-                let deadline = *close_deadline
-                    .get_or_insert_with(|| now64 + self.options.close_timeout.as_millis() as u64);
-                if now64 >= deadline {
+                let deadline = close_deadline
+                    .get_or_insert_with(|| Instant::now() + self.options.close_timeout);
+                if Instant::now() >= *deadline {
                     break;
                 }
             }
@@ -306,7 +307,7 @@ impl KcpSession {
                 packet = input_rx.recv() => {
                     if let Some(packet) = packet {
                         if kcp.input(&packet).is_ok() {
-                            last_rx = now_millis_u64();
+                            last_rx = Instant::now();
                         }
                     } else {
                         // mux 已释放；等待发送队列排空后关闭。
