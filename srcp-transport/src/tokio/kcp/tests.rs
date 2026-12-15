@@ -675,5 +675,32 @@ async fn ip_banned_after_challenge_denies_valid_cookie_retry() {
         "挑战签发后封禁的 IP 即使回显有效 cookie 也不应建会话"
     );
     assert_eq!(listener.session_count(), 0, "admit 复核失败后不应建会话");
+
+    // 对照组（审核建议：非空洞性自包含）：解封后走同样的「首包 → 收挑战 → 回显」
+    // 流程能建会话——证明封禁组的「无会话」确因 admit 复核拒绝，而非回显流程
+    // 本身建不了会话（cookie 无效也会表现为无会话）。
+    denied.store(false, Ordering::Relaxed);
+    let control = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    control
+        .send_to(&push_packet(6007, b"y"), address)
+        .await
+        .unwrap();
+    let mut control_buffer = vec![0u8; 128];
+    let (control_size, _) = timeout(
+        Duration::from_secs(2),
+        control.recv_from(&mut control_buffer),
+    )
+    .await
+    .expect("未封禁时应收到挑战")
+    .expect("挑战包接收失败");
+    control_buffer[5] = 2;
+    control
+        .send_to(&control_buffer[..control_size], address)
+        .await
+        .unwrap();
+    let _control_stream = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .expect("未封禁时同样的回显应能建会话");
+    assert_eq!(listener.session_count(), 1, "会话表应只剩对照组会话");
     std::mem::forget(listener);
 }
