@@ -58,6 +58,10 @@ const FAILURE_BURST: f64 = 10.0;
 const FAILURE_REFILL_PER_SEC: f64 = 1.0 / 6.0;
 /// 失败耗尽后的临时封禁时长。
 const FAILURE_BLOCK: Duration = Duration::from_secs(30);
+/// 失败/封禁聚合的 CIDR 前缀长度（审计项 ⑤）：IPv4 取 /24、IPv6 取 /64。
+/// 同一前缀内的失败合并计数，防止攻击者在子网内轮换 IP 绕过按-IP 限流。
+const FAILURE_PREFIX_V4_BITS: u32 = 24;
+const FAILURE_PREFIX_V6_BITS: u32 = 64;
 /// 优雅关闭的有界排空窗口：停止接受新连接并通知客户端后，给在途工作与
 /// GoAway 帧一个有限时间，避免无限等待或立即硬切。
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
@@ -421,6 +425,20 @@ struct FailureState {
     blocked_until: Option<Instant>,
 }
 
+/// 把 IP 归约到失败聚合前缀的网络地址：IPv4 取 /24、IPv6 取 /64。
+fn failure_prefix(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX << (32 - FAILURE_PREFIX_V4_BITS);
+            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX << (128 - FAILURE_PREFIX_V6_BITS);
+            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
+        }
+    }
+}
+
 struct HandshakePermit {
     limiter: Arc<Limiter>,
     ip: IpAddr,
@@ -505,8 +523,9 @@ impl Limiter {
 
     fn is_blocked(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
+        let prefix = failure_prefix(ip);
         let mut failures = self.failures.lock().expect("failures 锁");
-        let Some(state) = failures.get_mut(&ip) else {
+        let Some(state) = failures.get_mut(&prefix) else {
             return false;
         };
         if let Some(until) = state.blocked_until {
@@ -520,9 +539,11 @@ impl Limiter {
         false
     }
 
-    /// 记录一次失败；连续失败耗尽令牌后临时封禁该 IP。
+    /// 记录一次失败；失败按 CIDR 前缀聚合计数（审计项 ⑤），连续失败耗尽令牌
+    /// 后临时封禁该网段，防止子网内轮换 IP 绕过按-IP 限流。
     fn record_failure(&self, ip: IpAddr) {
         let now = Instant::now();
+        let prefix = failure_prefix(ip);
         let mut failures = self.failures.lock().expect("failures 锁");
         if failures.len() > 4096 {
             failures.retain(|_, state| {
@@ -530,7 +551,7 @@ impl Limiter {
                     || now.saturating_duration_since(state.last) < Duration::from_secs(600)
             });
         }
-        let state = failures.entry(ip).or_insert_with(|| FailureState {
+        let state = failures.entry(prefix).or_insert_with(|| FailureState {
             tokens: FAILURE_BURST,
             last: now,
             blocked_until: None,
@@ -546,7 +567,7 @@ impl Limiter {
             state.tokens = 0.0;
             state.blocked_until = Some(now + FAILURE_BLOCK);
             eprintln!(
-                "IP {ip} 握手/Attach 失败次数过多，封禁 {} s",
+                "网段 {prefix} 握手/Attach 失败次数过多，封禁 {} s",
                 FAILURE_BLOCK.as_secs()
             );
         }
@@ -3084,8 +3105,36 @@ mod tests {
         assert!(limiter.is_blocked(ip));
         assert!(limiter.begin_handshake(ip, false).is_none());
 
-        let other: IpAddr = "198.51.100.8".parse().expect("IP");
+        // 审计项 ⑤：失败按 /24 前缀聚合，同子网的其它 IP 一并封禁。
+        let same_subnet: IpAddr = "198.51.100.200".parse().expect("IP");
+        assert!(
+            limiter.is_blocked(same_subnet),
+            "同子网应被封禁（前缀聚合）"
+        );
+
+        // 不同子网不受影响。
+        let other: IpAddr = "198.51.101.7".parse().expect("IP");
         assert!(limiter.begin_handshake(other, false).is_some());
+        assert!(!limiter.is_blocked(other), "不同子网不应被封禁");
+    }
+
+    /// 审计项 ⑤：失败/封禁按 CIDR 前缀聚合，防止同子网轮换 IP 绕过按-IP 限流。
+    #[test]
+    fn failures_are_aggregated_by_cidr_prefix() {
+        let limiter = Arc::new(Limiter::new());
+        // 同一 /24 内轮换 12 个 IP，每个只失败 3 次（低于按-IP 阈值 10）：
+        // 按-IP 限流不会封禁任何一个，但聚合到前缀后共 36 次失败应封禁网段。
+        for host in 1..=12 {
+            let ip: IpAddr = format!("203.0.113.{host}").parse().expect("IP");
+            for _ in 0..3 {
+                limiter.record_failure(ip);
+            }
+        }
+        let probe: IpAddr = "203.0.113.50".parse().expect("IP");
+        assert!(limiter.is_blocked(probe), "同子网聚合失败后应封禁该网段");
+
+        let other: IpAddr = "198.51.100.1".parse().expect("IP");
+        assert!(!limiter.is_blocked(other), "不同子网不应被封禁");
     }
 
     #[test]
@@ -3613,7 +3662,7 @@ mod tests {
             .failures
             .lock()
             .expect("failures 锁")
-            .contains_key(&post_mac_peer.ip());
+            .contains_key(&failure_prefix(post_mac_peer.ip()));
         assert!(recorded, "MAC 后的失败应记账");
         assert!(
             !app.limiter.is_blocked(post_mac_peer.ip()),
