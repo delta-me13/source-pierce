@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -623,4 +624,56 @@ async fn failed_client_session_spawn_returns_error_and_cleans_up() {
         0,
         "spawn 失败的会话不应残留会话表（审计项 ③）"
     );
+}
+
+/// 审计项 ⑧：cookie 验证通过后 `create_session` 仍复核 admit——挑战签发后
+/// 才被 ban 的 IP，即使回显有效 cookie 也拿不到会话。
+///
+/// 审计项 ② 的测试覆盖「已封禁 IP 收不到挑战」；本条补上另一组合缺口：
+/// 挑战签发时 admit 尚放行，随后该 IP 被封禁（如握手失败记账所致），客户端
+/// 按挑战回显有效 cookie——服务端 admit 复核必须仍然拒绝、不建会话。
+#[tokio::test]
+async fn ip_banned_after_challenge_denies_valid_cookie_retry() {
+    let denied = Arc::new(AtomicBool::new(false));
+    let flag = denied.clone();
+    let admit: super::mux::Admit = Arc::new(move |_| !flag.load(Ordering::Relaxed));
+    let mut listener = KcpListener::bind_with_admission(
+        "127.0.0.1:0".parse().unwrap(),
+        cookie_server_options(),
+        Some(admit),
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // 首包（admit 放行）→ 收到有效挑战。
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&push_packet(6006, b"x"), address)
+        .await
+        .unwrap();
+    let mut buffer = vec![0u8; 128];
+    let (size, _) = timeout(Duration::from_secs(2), socket.recv_from(&mut buffer))
+        .await
+        .expect("应收到 cookie 挑战")
+        .expect("挑战包接收失败");
+    assert_eq!(buffer[4], 90, "应回 cmd=90 cookie 挑战包");
+    assert_eq!(buffer[5], 1, "类型应为挑战");
+
+    // 模拟挑战签发后封禁该 IP（如握手失败记账）。
+    denied.store(true, Ordering::Relaxed);
+
+    // 回显挑战（kind 改 2，与真实客户端 mux 行为一致）；cookie 本身仍有效。
+    buffer[5] = 2;
+    socket.send_to(&buffer[..size], address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(
+        timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "挑战签发后封禁的 IP 即使回显有效 cookie 也不应建会话"
+    );
+    assert_eq!(listener.session_count(), 0, "admit 复核失败后不应建会话");
+    std::mem::forget(listener);
 }
