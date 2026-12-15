@@ -95,6 +95,8 @@ send_window = 256
 receive_window = 256
 session_timeout_secs = 180
 close_timeout_secs = 5
+cookie = true                      # 无状态 cookie 可达性预认证（ADR-0021）；默认开
+cookie_ttl_secs = 30               # cookie 有效期（秒），1..=3600
 ```
 
 规则：
@@ -304,8 +306,12 @@ curl -v http://203.0.113.10:2222/
 - QUIC 重启后客户端按退避重连控制连接并重建数据连接池（E2E 覆盖）；
 - KCP 控制/数据连接共用一个客户端 UDP socket，服务端按 `(peer, conv)` 路由；
   控制连接首帧 `Register`、数据连接首帧 `Attach`，与 TCP 完全相同；
-- KCP 新会话只接受首个 `PUSH(sn=0)`，创建前执行 IP 预认证；全局 4096、单 IP 64
-  个 session，accept 队列 256；
+- KCP 新会话只接受首个 `PUSH(sn=0)`，默认先回无状态 cookie 挑战（mux 级 `cmd=90`）、
+  客户端回显验证通过后才建会话（ADR-0021），阻断为不可达源分配会话与缓冲；建会话
+  前执行 IP 预认证；全局 4096、单 IP 64 个 session，accept 队列 256；
+- `[server.kcp] cookie=false` 可关闭 cookie（回到首包即建会话），但**关闭即不防会话
+  耗尽**，仅建议可信网络使用；cookie 密钥当前为进程内随机密钥（重启后全部重新挑战），
+  持久化密钥文件（多实例共享）留作后续；
 - KCP 池与 QUIC 一样收敛到 16；日志带 `conv`、`peer`、`local`、`identity`/`key_id`；
 - KCP 不启用内置 AES/FEC，业务帧仍由应用层 AEAD 保护；MTU 1400、窗口 256、
   `nodelay(10 ms, resend=2)`；
