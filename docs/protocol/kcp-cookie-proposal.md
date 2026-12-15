@@ -46,14 +46,15 @@ KCP 固定头（`kcp::KCP_OVERHEAD`）没有承载 cookie 的字段，`cmd` 位�
 客户端                                服务端 mux
   │ -- PUSH(sn=0), conv=C ----------> │  无会话；不建会话、不分配缓冲
   │ <------- CookieChallenge{cookie}  │  Seal(addr, C, now, nonce)；零状态
-  │ -- CookieRetry{cookie, PUSH(sn=0)} --> │  Unseal + 校验 addr/C/有效期
-  │                                   │  通过 → admit/容量 → KcpSession::new → 入 accept → input(PUSH)
-  │                                   │  失败/过期 → 丢弃（或重发一次挑战，见 Q4）
+  │ -- CookieRetry{cookie} ----------> │  Unseal + 校验 addr/C/有效期
+  │                                   │  通过 → admit/容量 → KcpSession::new → 入 accept 队列
+  │ -- PUSH(sn=0)（KCP 重传）-------> │  首包由重传送达；会话建立后正常路由
+  │                                   │  失败/过期 → 丢弃（重传触发重新挑战，自愈，见 Q4）
 ```
 
 - `CookieChallenge` / `CookieRetry` 为 mux 级小帧（数十字节），不含 KCP 会话状态。
 - 服务端 `KcpMux::handle_datagram` 在「无会话 + 首包 `PUSH(sn=0)`」分支处插入 cookie 门控；`admit` 与容量检查保留在 cookie 验证**通过之后**。
-- 客户端 `KcpConnector` 需识别 `CookieChallenge`、保存 cookie、重发时携带。注意客户端 `add_client` 已先本地建会话（`mux.rs`），回显逻辑与该会话生命周期的衔接是开放问题 Q6。
+- 客户端 `KcpConnector` 识别 `CookieChallenge` 即原样回显（无存储、无密钥，Q6 已拍板）；服务端验证通过后才建会话，首包由客户端 KCP 重传送达。
 
 **方案 B（降级备选）**：cookie 走应用握手（新增预 `Hello` 帧或 `Hello` 扩展字段），仍先建 `KcpSession`，握手验证 cookie 后才准入/入 accept。实现较简，但每个伪造源仍分配一个会话缓冲，只减轻、不根治耗尽。
 
