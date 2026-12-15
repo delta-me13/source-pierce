@@ -2982,6 +2982,16 @@ fn fastrand_u64(app: &App) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+
+    use srcp_core::crypto::{IdentityKey, PublicKey, TokenSecret};
+    use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, STREAM_WINDOW};
+    use srcp_core::frame::{FrameDecoder, HEADER_LEN};
+    use srcp_core::handshake::{ClientConfig, ClientHandshake};
+    use srcp_transport::KcpOptions;
+    use tokio::net::TcpListener;
+
+    use crate::trust::TrustedProxies;
 
     fn connection_with_budget(id: u64, budget: u64) -> Arc<DataConnection> {
         let (tx, _rx) = mpsc::channel(1);
@@ -3211,5 +3221,366 @@ mod tests {
         assert_eq!(session.choose_data().expect("选择").id, second.id);
         second.draining.store(true, Ordering::Relaxed);
         assert!(session.choose_data().is_none());
+    }
+
+    /// 握手测试夹具：回环 TCP 上的客户端侧帧收发。
+    ///
+    /// 手工按帧编解码而不是复用 `FramedStream`，便于发送被篡改的帧：
+    /// 篡改只翻转 payload 字节，帧头与长度保持不变。
+    struct LoopbackClient {
+        stream: TcpStream,
+        decoder: FrameDecoder,
+    }
+
+    impl LoopbackClient {
+        async fn connect(addr: SocketAddr) -> Self {
+            let stream = TcpStream::connect(addr).await.expect("连接服务端");
+            Self {
+                stream,
+                decoder: FrameDecoder::new(),
+            }
+        }
+
+        async fn write_frame(&mut self, frame: &Frame) {
+            self.stream.write_all(&frame.encode()).await.expect("写帧");
+        }
+
+        /// 发送 MAC 被破坏的 Auth：payload 首字节翻转，帧结构不变。
+        async fn write_tampered_auth(&mut self, auth: &Frame) {
+            let mut wire = auth.encode();
+            wire[HEADER_LEN] ^= 1;
+            self.stream.write_all(&wire).await.expect("写篡改 Auth");
+        }
+
+        async fn read_frame(&mut self) -> io::Result<Frame> {
+            let mut chunk = [0u8; 4096];
+            loop {
+                if let Some(frame) = self
+                    .decoder
+                    .next(MAX_HANDSHAKE_PAYLOAD as u32)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                {
+                    return Ok(frame);
+                }
+                let read = self.stream.read(&mut chunk).await?;
+                if read == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "对端在帧边界前关闭连接",
+                    ));
+                }
+                self.decoder.push(&chunk[..read]);
+            }
+        }
+    }
+
+    /// 握手测试夹具：一个身份、一个 token、allowed key_id 集合与最小 `Config`/`App`。
+    struct HandshakeFixture {
+        app: Arc<App>,
+        identity: Arc<Identity>,
+        token: Arc<Token>,
+        allowed: Arc<HashSet<[u8; 16]>>,
+    }
+
+    fn handshake_app() -> HandshakeFixture {
+        let rng = SystemRandom::new();
+        let (key, _) = IdentityKey::generate(&rng).expect("生成身份");
+        let public = *key.public();
+        let secret = TokenSecret::new(vec![0x5au8; 32]).expect("生成 token 秘密");
+        let identity = Arc::new(Identity {
+            id: "test-identity".to_owned(),
+            key,
+            public,
+            listen_tcp: None,
+            listen_kcp: None,
+            listen_quic: None,
+            cert: None,
+        });
+        let token = Arc::new(Token {
+            client_id: "test-client".to_owned(),
+            identity: identity.id.clone(),
+            secret: secret.clone(),
+            users: Vec::new(),
+            enabled: true,
+            token_id: secret.token_id(),
+        });
+        let mut allowed = HashSet::new();
+        allowed.insert(public.key_id());
+        let app = Arc::new(App::new(Config {
+            public_listen: "127.0.0.1".parse().expect("回环地址"),
+            identities: vec![identity.clone()],
+            tokens: vec![token.clone()],
+            tunnels: Vec::new(),
+            max_data_connections_per_client: 1,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
+            max_client_buffer_bytes: DEFAULT_BUFFER_BYTES,
+            trusted_proxies: TrustedProxies::default(),
+            kcp: KcpOptions::default(),
+            kcp_cookie: true,
+            kcp_cookie_ttl: Duration::from_secs(30),
+        }));
+        HandshakeFixture {
+            app,
+            identity,
+            token,
+            allowed: Arc::new(allowed),
+        }
+    }
+
+    /// 客户端握手配置：与 `server_handshake` 的容量与套件保持兼容。
+    fn client_config(public_key: PublicKey, token: &TokenSecret) -> ClientConfig {
+        ClientConfig {
+            public_key,
+            token: token.clone(),
+            transport: Transport::Tcp,
+            caps: Caps::from_bits(caps::ZSTD),
+            required_caps: Caps::NONE,
+            suites: vec![AeadAlgorithm::Aes256Gcm, AeadAlgorithm::ChaCha20Poly1305],
+            max_frame: 16 * 1024,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
+            buffer_bytes: DEFAULT_BUFFER_BYTES,
+        }
+    }
+
+    /// 回归保护：握手成功路径在真实回环 TCP 上完整走通
+    /// （Hello → HelloAck → Auth → AuthAck）：`server_handshake` 返回
+    /// `ServerLink`，客户端也能验证 `AuthAck` 并完成握手。
+    #[tokio::test]
+    async fn handshake_over_loopback_tcp_succeeds() {
+        let HandshakeFixture {
+            app,
+            identity,
+            token,
+            allowed,
+        } = handshake_app();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口");
+        let mut client = LoopbackClient::connect(listener.local_addr().expect("监听地址")).await;
+        let (server_stream, peer) = listener.accept().await.expect("接受连接");
+        let local = server_stream.local_addr().expect("服务端本端地址");
+
+        let server = async {
+            let stream = Stream::tcp(server_stream, peer, local);
+            let transport = stream.transport();
+            let mut framed = FramedStream::new(stream);
+            server_handshake(&app, &mut framed, &allowed, transport).await
+        };
+        let client_side = async {
+            let rng = SystemRandom::new();
+            let mut handshake = ClientHandshake::new(client_config(identity.public, &token.secret))
+                .expect("客户端握手");
+            let hello = handshake.start(&rng).expect("Hello");
+            client.write_frame(&hello).await;
+            let ack = client.read_frame().await.expect("读取 HelloAck");
+            let auth = handshake.on_hello_ack(&ack).expect("Auth");
+            client.write_frame(&auth).await;
+            let auth_ack = client.read_frame().await.expect("读取 AuthAck");
+            handshake.on_auth_ack(&auth_ack).expect("客户端完成")
+        };
+        let (server_result, client_established) = tokio::join!(server, client_side);
+
+        let link = match server_result {
+            Ok(link) => link,
+            Err(failure) => panic!("握手应成功，实际失败：{}", failure.error),
+        };
+        assert_eq!(link.identity.id, identity.id);
+        assert_eq!(link.token.client_id, token.client_id);
+        assert_eq!(link.stream_window, STREAM_WINDOW);
+        assert_eq!(link.connection_window, CONNECTION_WINDOW);
+        assert_eq!(link.buffer_bytes, DEFAULT_BUFFER_BYTES);
+        // TCP 传输使用应用层 AEAD：客户端必须派生出会话密钥。
+        assert!(client_established.session_keys.is_some());
+        assert_eq!(client_established.max_frame, 16 * 1024);
+    }
+
+    /// 回归保护：Hello 引用未知 identity key_id 时，`server_handshake` 必须在
+    /// MAC 验证之前失败（`mac_verified=false`）；此类失败不进入失败记账。
+    #[tokio::test]
+    async fn unknown_identity_hello_is_pre_mac_failure() {
+        let HandshakeFixture {
+            app,
+            identity: _,
+            token,
+            allowed,
+        } = handshake_app();
+        let rng = SystemRandom::new();
+        let (other_key, _) = IdentityKey::generate(&rng).expect("生成另一个身份");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口");
+        let mut client = LoopbackClient::connect(listener.local_addr().expect("监听地址")).await;
+        let (server_stream, peer) = listener.accept().await.expect("接受连接");
+        let local = server_stream.local_addr().expect("服务端本端地址");
+
+        let server = async {
+            let stream = Stream::tcp(server_stream, peer, local);
+            let transport = stream.transport();
+            let mut framed = FramedStream::new(stream);
+            server_handshake(&app, &mut framed, &allowed, transport).await
+        };
+        let client_side = async {
+            // 客户端选择另一个身份的 key_id；服务端 allowed 中没有它。
+            let mut handshake =
+                ClientHandshake::new(client_config(*other_key.public(), &token.secret))
+                    .expect("客户端握手");
+            let hello = handshake.start(&rng).expect("Hello");
+            client.write_frame(&hello).await;
+        };
+        let (server_result, _) = tokio::join!(server, client_side);
+
+        let failure = match server_result {
+            Ok(_) => panic!("未知身份应失败"),
+            Err(failure) => failure,
+        };
+        assert!(!failure.mac_verified, "未知身份是 MAC 之前的失败");
+        assert_eq!(failure.error, Error::UnknownIdentity);
+        assert!(
+            app.limiter.failures.lock().expect("failures 锁").is_empty(),
+            "预认证失败不应记账"
+        );
+    }
+
+    /// 回归保护：客户端完成 Hello/HelloAck 后发送篡改的 Auth，`finish()` 返回
+    /// `BadMac`；`server_handshake` 必须把它归类为 MAC 之后的失败
+    /// （`mac_verified=true`）——这是唯一会记账并回应的失败类别。
+    #[tokio::test]
+    async fn tampered_auth_is_post_mac_failure() {
+        let HandshakeFixture {
+            app,
+            identity,
+            token,
+            allowed,
+        } = handshake_app();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口");
+        let mut client = LoopbackClient::connect(listener.local_addr().expect("监听地址")).await;
+        let (server_stream, peer) = listener.accept().await.expect("接受连接");
+        let local = server_stream.local_addr().expect("服务端本端地址");
+
+        let server = async {
+            let stream = Stream::tcp(server_stream, peer, local);
+            let transport = stream.transport();
+            let mut framed = FramedStream::new(stream);
+            server_handshake(&app, &mut framed, &allowed, transport).await
+        };
+        let client_side = async {
+            let rng = SystemRandom::new();
+            let mut handshake = ClientHandshake::new(client_config(identity.public, &token.secret))
+                .expect("客户端握手");
+            let hello = handshake.start(&rng).expect("Hello");
+            client.write_frame(&hello).await;
+            let ack = client.read_frame().await.expect("读取 HelloAck");
+            let auth = handshake.on_hello_ack(&ack).expect("Auth");
+            // 篡改 Auth 的 MAC：帧类型与长度不变，只有 MAC 内容被破坏。
+            client.write_tampered_auth(&auth).await;
+        };
+        let (server_result, _) = tokio::join!(server, client_side);
+
+        let failure = match server_result {
+            Ok(_) => panic!("篡改 MAC 应失败"),
+            Err(failure) => failure,
+        };
+        assert!(failure.mac_verified, "BadMac 是 MAC 验证之后的失败");
+        assert_eq!(failure.error, Error::BadMac);
+    }
+
+    /// 回归保护（P0-2 止血版失败策略）：`handle_connection` 只对 MAC 验证之后
+    /// 的失败记账并回应 `HandshakeError` 诊断帧；预认证失败既不记账也不回应，
+    /// 防止 UDP 源伪造下的封禁污染与放大回应。
+    #[tokio::test]
+    async fn handshake_failure_policy_records_only_post_mac_failures() {
+        let HandshakeFixture {
+            app,
+            identity,
+            token,
+            allowed,
+        } = handshake_app();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定回环端口");
+        let local = listener.local_addr().expect("监听地址");
+
+        // 第一轮：预认证失败（Hello 引用未知 identity）——不记账、不回应。
+        let pre_mac_result = {
+            let mut client = LoopbackClient::connect(local).await;
+            let (server_stream, peer) = listener.accept().await.expect("接受连接");
+            let server_local = server_stream.local_addr().expect("服务端本端地址");
+            let stream = Stream::tcp(server_stream, peer, server_local);
+            let server_app = app.clone();
+            let server_allowed = allowed.clone();
+            let server = async move {
+                handle_connection(server_app, stream, server_local, server_allowed).await
+            };
+            let client_side = async {
+                let rng = SystemRandom::new();
+                let (other_key, _) = IdentityKey::generate(&rng).expect("生成另一个身份");
+                let mut handshake =
+                    ClientHandshake::new(client_config(*other_key.public(), &token.secret))
+                        .expect("客户端握手");
+                let hello = handshake.start(&rng).expect("Hello");
+                client.write_frame(&hello).await;
+                // 不回应：客户端只会读到连接关闭（EOF）。
+                let error = client.read_frame().await.expect_err("不应收到回应帧");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            };
+            let (server_result, _) = tokio::join!(server, client_side);
+            server_result
+        };
+        assert!(pre_mac_result.is_err(), "握手失败应返回 Err");
+        assert!(
+            app.limiter.failures.lock().expect("failures 锁").is_empty(),
+            "预认证失败不应记账"
+        );
+
+        // 第二轮：MAC 之后的失败（篡改 Auth）——记账并回应 BadMac 诊断帧。
+        let (post_mac_result, post_mac_peer) = {
+            let mut client = LoopbackClient::connect(local).await;
+            let (server_stream, peer) = listener.accept().await.expect("接受连接");
+            let server_local = server_stream.local_addr().expect("服务端本端地址");
+            let stream = Stream::tcp(server_stream, peer, server_local);
+            let server_app = app.clone();
+            let server_allowed = allowed.clone();
+            let server = async move {
+                handle_connection(server_app, stream, server_local, server_allowed).await
+            };
+            let client_side = async {
+                let rng = SystemRandom::new();
+                let mut handshake =
+                    ClientHandshake::new(client_config(identity.public, &token.secret))
+                        .expect("客户端握手");
+                let hello = handshake.start(&rng).expect("Hello");
+                client.write_frame(&hello).await;
+                let ack = client.read_frame().await.expect("读取 HelloAck");
+                let auth = handshake.on_hello_ack(&ack).expect("Auth");
+                client.write_tampered_auth(&auth).await;
+                // MAC 之后的失败必须回应一个 HandshakeError 诊断帧。
+                let error_frame = client.read_frame().await.expect("应收到 HandshakeError");
+                assert_eq!(error_frame.frame_type(), FrameType::HandshakeError);
+                let diagnostic =
+                    HandshakeError::decode(error_frame.payload()).expect("解码 HandshakeError");
+                assert_eq!(diagnostic.status, Status::BadMac);
+            };
+            let (server_result, _) = tokio::join!(server, client_side);
+            (server_result, peer)
+        };
+        assert!(post_mac_result.is_err(), "握手失败应返回 Err");
+
+        // 策略副作用：只有 MAC 之后的失败进入 limiter 记账。
+        // 先取出结果再释放锁，避免持锁调用 `is_blocked` 造成自死锁。
+        let recorded = app
+            .limiter
+            .failures
+            .lock()
+            .expect("failures 锁")
+            .contains_key(&post_mac_peer.ip());
+        assert!(recorded, "MAC 后的失败应记账");
+        assert!(
+            !app.limiter.is_blocked(post_mac_peer.ip()),
+            "单次失败不应立即封禁"
+        );
     }
 }
