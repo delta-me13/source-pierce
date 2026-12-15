@@ -8,7 +8,9 @@
 > UDP 出口 PP v2、TCP/UDP 入口 PP（`trusted_proxies` 强制）、接收窗口/本地准入、
 > 控制/数据连接退避与失败限速已打通。QUIC 支持自签证书 + SPKI pin、ALPN
 > `srcp/1`、一连接一双向流与池上限 16；KCP 使用 `kcp 0.5.3` sans-IO + 自建
-> UDP mux，客户端控制/数据连接共用一个 socket、按 conv 复用，池上限 16。
+> UDP mux，客户端控制/数据连接共用一个 socket、按 conv 复用，池上限 16；新会话
+> 默认先过无状态 cookie 可达性预认证（[ADR-0021](docs/adr/0021-kcp-stateless-cookie.md)，
+> `[server.kcp] cookie=false` 可关闭）。
 > 使用说明见 [P4 使用说明](docs/p0-usage.md)，路线见
 > [ADR-0010](docs/adr/0010-roadmap.md)，KCP 决策见
 > [ADR-0020](docs/adr/0020-kcp-tokio-mux.md)。
