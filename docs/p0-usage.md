@@ -96,7 +96,7 @@ receive_window = 256
 session_timeout_secs = 180
 close_timeout_secs = 5
 cookie = true                      # 无状态 cookie 可达性预认证（ADR-0021）；默认开
-cookie_ttl_secs = 30               # cookie 有效期（秒），1..=3600
+cookie_ttl_secs = 30               # cookie 有效期（秒），1..=600（不超过密钥保留窗口）
 ```
 
 规则：
@@ -312,6 +312,9 @@ curl -v http://203.0.113.10:2222/
 - `[server.kcp] cookie=false` 可关闭 cookie（回到首包即建会话），但**关闭即不防会话
   耗尽**，仅建议可信网络使用；cookie 密钥当前为进程内随机密钥（重启后全部重新挑战），
   持久化密钥文件（多实例共享）留作后续；
+- KCP 单会话内存有界（接收通道、写队列与分片重组预算合计约 2–3 MB 量级），全局
+  4096 会话上限决定理论天花板；cookie 阻断不可达源分配是主要缓解，可达源洪泛受
+  单 IP 64 上限与 KCP 握手配额约束；
 - KCP 池与 QUIC 一样收敛到 16；日志带 `conv`、`peer`、`local`、`identity`/`key_id`；
 - KCP 不启用内置 AES/FEC，业务帧仍由应用层 AEAD 保护；MTU 1400、窗口 256、
   `nodelay(10 ms, resend=2)`；

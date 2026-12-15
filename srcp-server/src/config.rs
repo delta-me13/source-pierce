@@ -90,7 +90,7 @@ struct RawKcp {
     close_timeout_secs: Option<u64>,
     /// 无状态 cookie 可达性预认证（ADR-0021）；缺省开启。
     cookie: Option<bool>,
-    /// cookie 有效期（秒）；缺省 30。
+    /// cookie 有效期（秒）；缺省 30，1..=600（不超过 cookie 密钥保留窗口）。
     cookie_ttl_secs: Option<u64>,
 }
 
@@ -411,8 +411,10 @@ impl Config {
             .context("server.trusted_proxies 含非法 CIDR")?;
         let kcp_cookie = raw.kcp.cookie.unwrap_or(true);
         let kcp_cookie_ttl_secs = raw.kcp.cookie_ttl_secs.unwrap_or(30);
-        if !(1..=3600).contains(&kcp_cookie_ttl_secs) {
-            bail!("server.kcp.cookie_ttl_secs 必须在 1..=3600 之间");
+        if !(1..=600).contains(&kcp_cookie_ttl_secs) {
+            bail!(
+                "server.kcp.cookie_ttl_secs 必须在 1..=600 之间（不超过 cookie 密钥保留窗口：轮换周期 × 2）"
+            );
         }
         let kcp_cookie_ttl = Duration::from_secs(kcp_cookie_ttl_secs);
         let kcp = raw.kcp.into_options()?;
