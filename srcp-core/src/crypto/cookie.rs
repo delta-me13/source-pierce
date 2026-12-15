@@ -33,14 +33,16 @@ pub const COOKIE_BLOB_LEN: usize = 8 + COOKIE_NONCE_LEN + COOKIE_TAG_LEN;
 struct Keys {
     current: [u8; COOKIE_KEY_LEN],
     previous: Option<[u8; COOKIE_KEY_LEN]>,
-    last_rotation_ms: u64,
+    /// 轮换基准时间；`None` 表示尚未锚定（首次 `seal` 时锚定，审计项 ④）。
+    last_rotation_ms: Option<u64>,
 }
 
 /// 无状态 cookie 密封器。
 ///
 /// [`Self::seal`] 用当前密钥签发；[`Self::verify`] 依次尝试当前与上一把密钥，
 /// 覆盖轮换窗口。内部用 [`Mutex`] 支持共享引用下的惰性轮换：`seal` 时检查
-/// 轮换周期是否到期，到期则把当前密钥降为上一把并换新密钥。
+/// 轮换周期是否到期，到期则把当前密钥降为上一把并换新密钥。轮换基准在首次
+/// `seal` 时锚定：初始密钥至少完整服务一个轮换周期（审计项 ④）。
 pub struct CookieSealer {
     keys: Mutex<Keys>,
     ttl: Duration,
@@ -54,7 +56,7 @@ impl CookieSealer {
             keys: Mutex::new(Keys {
                 current: key,
                 previous: None,
-                last_rotation_ms: 0,
+                last_rotation_ms: None,
             }),
             ttl,
             rotation,
@@ -153,8 +155,15 @@ impl CookieSealer {
             return;
         }
         let mut keys = self.lock();
-        if now_ms.saturating_sub(keys.last_rotation_ms) < interval {
-            return;
+        match keys.last_rotation_ms {
+            // 首次签发：锚定轮换基线而不轮换（审计项 ④：修复前基线为 0，
+            // 真实时间戳首签会立即轮换，初始密钥从不作为当前密钥）。
+            None => {
+                keys.last_rotation_ms = Some(now_ms);
+                return;
+            }
+            Some(last) if now_ms.saturating_sub(last) < interval => return,
+            Some(_) => {}
         }
         let mut next = [0u8; COOKIE_KEY_LEN];
         if SystemRandom::new().fill(&mut next).is_err() {
@@ -165,13 +174,19 @@ impl CookieSealer {
         }
         let outgoing = std::mem::replace(&mut keys.current, next);
         keys.previous = Some(outgoing);
-        keys.last_rotation_ms = now_ms;
+        keys.last_rotation_ms = Some(now_ms);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Keys> {
         self.keys
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 测试观测：是否已持有上一把密钥（轮换状态验证用，审计项 ④）。
+    #[cfg(test)]
+    pub(crate) fn has_previous_key(&self) -> bool {
+        self.lock().previous.is_some()
     }
 }
 
@@ -249,7 +264,7 @@ mod tests {
         // 轮换周期 100 ms；初始密钥 7。
         let sealer = sealer(7, Duration::from_secs(30), Duration::from_millis(100));
         let binding = b"binding";
-        let old = sealer.seal(binding, 1, 0); // last_rotation=0，未到期，用密钥 7。
+        let old = sealer.seal(binding, 1, 0); // 首次签发锚定基线（t=0），用密钥 7。
 
         // 时间推进到 150 ms，触发轮换：当前换新密钥，旧密钥 7 降为上一把。
         let fresh = sealer.seal(binding, 2, 150);
@@ -266,11 +281,43 @@ mod tests {
     fn rotation_drops_key_after_two_rotations() {
         let sealer = sealer(7, Duration::from_secs(3600), Duration::from_millis(100));
         let binding = b"binding";
-        let first = sealer.seal(binding, 1, 0); // 密钥 7。
+        let first = sealer.seal(binding, 1, 0); // 首次签发锚定基线（t=0），密钥 7。
         sealer.seal(binding, 2, 150); // 轮换一次：7 → previous。
         sealer.seal(binding, 3, 300); // 轮换两次：previous(7) 被丢弃。
         // 第一次的 cookie 用密钥 7，已被丢弃，应拒绝。
         assert!(sealer.verify(&first, binding, 1, 300).is_err());
+    }
+
+    /// 审计项 ④：首次签发只锚定轮换基线，不立即轮换。
+    ///
+    /// 修复前 `last_rotation_ms` 初始为 0：以真实墙钟时间戳（远大于轮换周期）
+    /// 首签会立即轮换，初始密钥从不作为当前密钥，轮换窗口实际从 epoch 起算。
+    /// 未来 cookie 密钥持久化后，这会导致启动后首次签发即轮换掉持久化密钥。
+    #[test]
+    fn first_seal_anchors_rotation_baseline_without_rotating() {
+        let sealer = sealer(7, Duration::from_secs(3600), Duration::from_millis(100));
+        let binding = b"binding";
+        let now = 1_700_000_000_000u64; // 近似真实墙钟毫秒。
+        let blob = sealer.seal(binding, 1, now);
+        assert!(
+            !sealer.has_previous_key(),
+            "首次签发应只锚定轮换基线而不轮换（审计项 ④）"
+        );
+        sealer.verify(&blob, binding, 1, now).expect("应通过");
+
+        // 锚定后的一个轮换周期内：仍不轮换。
+        sealer.seal(binding, 2, now + 99);
+        assert!(!sealer.has_previous_key(), "轮换周期未到期不应轮换");
+
+        // 周期到期后轮换：新密钥为当前、初始密钥降为上一把，窗口内仍可验证。
+        let rotated = sealer.seal(binding, 3, now + 100);
+        assert!(sealer.has_previous_key(), "轮换周期到期应轮换");
+        sealer
+            .verify(&rotated, binding, 3, now + 100)
+            .expect("新密钥签发的 cookie 应通过");
+        sealer
+            .verify(&blob, binding, 1, now + 100)
+            .expect("轮换窗口内旧 cookie 应通过");
     }
 
     #[test]
