@@ -130,6 +130,10 @@ pub struct KcpServerOptions {
     pub cookie: bool,
     /// cookie 有效期；仅在 `cookie` 开启时使用。
     pub cookie_ttl: Duration,
+    /// cookie 密钥轮换周期（ADR-0021 Q3，默认 5 min）；服务端同时持有
+    /// 「当前 + 上一把」覆盖轮换窗口。生产用默认值；测试可缩短以验证
+    /// 轮换边界行为。
+    pub cookie_rotation: Duration,
 }
 
 impl Default for KcpServerOptions {
@@ -141,6 +145,7 @@ impl Default for KcpServerOptions {
             accept_backlog: 256,
             cookie: false,
             cookie_ttl: Duration::from_secs(30),
+            cookie_rotation: Duration::from_secs(300),
         }
     }
 }

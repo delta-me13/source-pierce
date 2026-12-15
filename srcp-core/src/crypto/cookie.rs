@@ -64,13 +64,15 @@ impl CookieSealer {
     }
 
     /// 生成随机密钥并构造（生产路径）。
-    pub fn generate(ttl: Duration, rotation: Duration) -> Self {
+    ///
+    /// CSPRNG 失败时返回 `Err` 而非静默回退全零密钥（审计 L-2）：全零密钥会让
+    /// cookie 门控形同虚设且无从察觉，调用方必须 fail-closed（如拒绝启动监听）。
+    pub fn generate(ttl: Duration, rotation: Duration) -> Result<Self> {
         let mut key = [0u8; COOKIE_KEY_LEN];
-        // SystemRandom 读取 OS CSPRNG，几乎不会失败；保底零密钥仅防意外。
-        if SystemRandom::new().fill(&mut key).is_err() {
-            key = [0u8; COOKIE_KEY_LEN];
-        }
-        Self::new(key, ttl, rotation)
+        SystemRandom::new()
+            .fill(&mut key)
+            .map_err(|_| Error::Crypto("cookie 密钥生成失败：CSPRNG 不可用"))?;
+        Ok(Self::new(key, ttl, rotation))
     }
 
     /// 签发绑定 `binding` 与 `conv` 的 cookie；`issued_at_ms` 由调用方提供以便测试。
@@ -315,7 +317,8 @@ mod tests {
 
     #[test]
     fn generated_sealer_produces_distinct_cookies() {
-        let sealer = CookieSealer::generate(Duration::from_secs(30), Duration::ZERO);
+        let sealer =
+            CookieSealer::generate(Duration::from_secs(30), Duration::ZERO).expect("CSPRNG 应可用");
         let binding = b"binding";
         let a = sealer.seal(binding, 1, 100);
         let b = sealer.seal(binding, 1, 100);

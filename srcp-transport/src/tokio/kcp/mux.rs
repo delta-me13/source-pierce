@@ -28,8 +28,6 @@ const COOKIE_CMD: u8 = 90;
 const COOKIE_CHALLENGE: u8 = 1;
 /// cookie 包类型：客户端回显。
 const COOKIE_RETRY: u8 = 2;
-/// cookie 密钥轮换周期（惰性触发于 `seal`）。
-const COOKIE_ROTATION: Duration = Duration::from_secs(300);
 /// cookie 包头部：conv(4) + cmd(1) + kind(1)。
 const COOKIE_HEADER_LEN: usize = 6;
 /// cookie 包总长：头部 + 密封 blob。
@@ -52,6 +50,8 @@ struct CookieGate {
     enabled: bool,
     /// cookie 有效期。
     ttl: Duration,
+    /// cookie 密钥轮换周期（惰性触发于 `seal`）。
+    rotation: Duration,
 }
 
 /// 把 `SocketAddr` 序列化成绑定字节（family + IP + 端口），供 cookie 密封使用。
@@ -110,8 +110,13 @@ impl KcpMux {
         options.validate()?;
         let local = socket.local_addr()?;
         // 仅服务端在启用 cookie 时构造密封器；客户端只回显挑战、无需密钥。
+        // 密钥生成失败 fail-closed（审计 L-2）：宁拒绝启动监听，不静默用全零密钥。
         let cookie_sealer = if matches!(role, Role::Server { .. }) && cookie.enabled {
-            Some(CookieSealer::generate(cookie.ttl, COOKIE_ROTATION))
+            Some(
+                CookieSealer::generate(cookie.ttl, cookie.rotation).map_err(|error| {
+                    io::Error::other(format!("cookie 密钥生成失败（fail-closed）：{error}"))
+                })?,
+            )
         } else {
             None
         };
@@ -472,6 +477,7 @@ impl KcpConnector {
             CookieGate {
                 enabled: false,
                 ttl: Duration::from_secs(30),
+                rotation: Duration::from_secs(300),
             },
         )
         .await?;
@@ -528,6 +534,7 @@ impl KcpListener {
             CookieGate {
                 enabled: options.cookie,
                 ttl: options.cookie_ttl,
+                rotation: options.cookie_rotation,
             },
         )
         .await?;
