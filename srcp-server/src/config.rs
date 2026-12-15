@@ -88,6 +88,10 @@ struct RawKcp {
     receive_window: Option<u16>,
     session_timeout_secs: Option<u64>,
     close_timeout_secs: Option<u64>,
+    /// 无状态 cookie 可达性预认证（ADR-0021）；缺省开启。
+    cookie: Option<bool>,
+    /// cookie 有效期（秒）；缺省 30。
+    cookie_ttl_secs: Option<u64>,
 }
 
 impl RawKcp {
@@ -360,6 +364,10 @@ pub struct Config {
     pub trusted_proxies: TrustedProxies,
     /// KCP 参数。
     pub kcp: KcpOptions,
+    /// KCP 无状态 cookie 可达性预认证开关（ADR-0021）；默认开启。
+    pub kcp_cookie: bool,
+    /// cookie 有效期。
+    pub kcp_cookie_ttl: Duration,
 }
 
 impl std::fmt::Debug for Config {
@@ -401,6 +409,12 @@ impl Config {
             .with_context(|| format!("server.public_listen 不是 IP：{}", raw.public_listen))?;
         let trusted_proxies = TrustedProxies::parse(&raw.trusted_proxies)
             .context("server.trusted_proxies 含非法 CIDR")?;
+        let kcp_cookie = raw.kcp.cookie.unwrap_or(true);
+        let kcp_cookie_ttl_secs = raw.kcp.cookie_ttl_secs.unwrap_or(30);
+        if !(1..=3600).contains(&kcp_cookie_ttl_secs) {
+            bail!("server.kcp.cookie_ttl_secs 必须在 1..=3600 之间");
+        }
+        let kcp_cookie_ttl = Duration::from_secs(kcp_cookie_ttl_secs);
         let kcp = raw.kcp.into_options()?;
 
         FlowLimits::new(
@@ -670,6 +684,8 @@ impl Config {
         Ok(Self {
             public_listen,
             kcp,
+            kcp_cookie,
+            kcp_cookie_ttl,
             identities,
             tokens,
             tunnels,

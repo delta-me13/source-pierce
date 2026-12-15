@@ -191,6 +191,8 @@ async fn serve(config: Config) -> Result<()> {
             address,
             KcpServerOptions {
                 kcp: app.config.kcp,
+                cookie: app.config.kcp_cookie,
+                cookie_ttl: app.config.kcp_cookie_ttl,
                 ..KcpServerOptions::default()
             },
             Arc::new(move |ip| !admission.is_blocked(ip)),
