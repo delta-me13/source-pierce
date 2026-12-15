@@ -9,11 +9,13 @@
 //! 以最小生命周期存在；所有密钥比较走常量时间实现。
 
 mod aead;
+mod cookie;
 mod identity;
 mod kdf;
 mod token;
 
 pub use aead::DirectionalCipher;
+pub use cookie::{COOKIE_BLOB_LEN, COOKIE_KEY_LEN, COOKIE_NONCE_LEN, COOKIE_TAG_LEN, CookieSealer};
 pub use identity::{IdentityKey, PublicKey, hex_lower, verify_signature};
 pub use kdf::{
     EphemeralKey, SessionKeys, auth_key, constant_time_eq, derive_session_keys,
