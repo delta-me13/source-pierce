@@ -76,16 +76,28 @@ impl CookieSealer {
     /// 签发绑定 `binding` 与 `conv` 的 cookie；`issued_at_ms` 由调用方提供以便测试。
     ///
     /// nonce 随机生成，保证同 `binding`/`conv` 多次签发的 cookie 互不相同。
+    /// 轮换判定与签名在同一临界区内完成（审核建议）：签名所用密钥与轮换后的
+    /// 状态原子一致，消除旧实现两段加锁之间被其他线程轮换的竞态。
     pub fn seal(&self, binding: &[u8], conv: u32, issued_at_ms: u64) -> [u8; COOKIE_BLOB_LEN] {
         let mut nonce = [0u8; COOKIE_NONCE_LEN];
         if SystemRandom::new().fill(&mut nonce).is_err() {
             nonce = [0u8; COOKIE_NONCE_LEN];
         }
-        self.rotate_if_due(issued_at_ms);
+        let mut keys = self.lock();
+        self.rotate_if_due(&mut keys, issued_at_ms);
+        let tag = hmac_sha256(
+            &keys.current,
+            &[
+                binding,
+                &conv.to_be_bytes(),
+                &issued_at_ms.to_be_bytes(),
+                &nonce,
+            ],
+        );
+        drop(keys);
         let mut blob = [0u8; COOKIE_BLOB_LEN];
         blob[..8].copy_from_slice(&issued_at_ms.to_be_bytes());
         blob[8..8 + COOKIE_NONCE_LEN].copy_from_slice(&nonce);
-        let tag = self.sign(binding, conv, issued_at_ms, &nonce);
         blob[8 + COOKIE_NONCE_LEN..].copy_from_slice(&tag);
         blob
     }
@@ -130,31 +142,12 @@ impl CookieSealer {
         Err(Error::BadMac)
     }
 
-    fn sign(
-        &self,
-        binding: &[u8],
-        conv: u32,
-        issued_at_ms: u64,
-        nonce: &[u8],
-    ) -> [u8; COOKIE_TAG_LEN] {
-        let keys = self.lock();
-        hmac_sha256(
-            &keys.current,
-            &[
-                binding,
-                &conv.to_be_bytes(),
-                &issued_at_ms.to_be_bytes(),
-                nonce,
-            ],
-        )
-    }
-
-    fn rotate_if_due(&self, now_ms: u64) {
+    /// 轮换判定：须持有 `keys` 锁调用（`seal` 的单一临界区内使用）。
+    fn rotate_if_due(&self, keys: &mut std::sync::MutexGuard<'_, Keys>, now_ms: u64) {
         let interval = self.rotation.as_millis() as u64;
         if interval == 0 {
             return;
         }
-        let mut keys = self.lock();
         match keys.last_rotation_ms {
             // 首次签发：锚定轮换基线而不轮换（审计项 ④：修复前基线为 0，
             // 真实时间戳首签会立即轮换，初始密钥从不作为当前密钥）。
