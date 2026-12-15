@@ -25,6 +25,10 @@ pub struct KcpOptions {
     pub session_timeout: Duration,
     /// 主动关闭后等待未确认数据发送/重传的最长时间。
     pub close_timeout: Duration,
+    /// 测试专用：强制 `configure` 失败，验证会话任务启动失败时的容量清理
+    /// （审计项 ③）。仅 test 构建存在，不进入公开 API。
+    #[cfg(test)]
+    pub(crate) force_configure_error: bool,
 }
 
 impl Default for KcpOptions {
@@ -39,6 +43,8 @@ impl Default for KcpOptions {
             receive_window: 256,
             session_timeout: Duration::from_secs(180),
             close_timeout: Duration::from_secs(5),
+            #[cfg(test)]
+            force_configure_error: false,
         }
     }
 }
@@ -91,6 +97,12 @@ impl KcpOptions {
 
     #[cfg(feature = "kcp")]
     pub(crate) fn configure<W: io::Write>(&self, kcp: &mut kcp::Kcp<W>) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            if self.force_configure_error {
+                return Err(io::Error::other("测试：强制 configure 失败"));
+            }
+        }
         kcp.set_mtu(self.mtu)?;
         kcp.set_nodelay(self.nodelay, self.interval, self.resend, self.no_congestion);
         kcp.set_wndsize(self.send_window, self.receive_window);

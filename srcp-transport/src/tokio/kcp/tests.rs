@@ -178,7 +178,7 @@ async fn closed_session_wakes_blocked_reader_with_eof() {
     )
     .unwrap();
     let mut stream = super::stream::KcpStream::new(session.clone());
-    session.spawn();
+    session.spawn().expect("会话任务应能启动");
 
     // 读取者先挂起在接收通道上，再关闭会话。
     let reader = tokio::spawn(async move { stream.read(&mut [0u8; 4]).await });
@@ -481,4 +481,146 @@ async fn cookie_disabled_creates_session_on_first_packet() {
         .expect("cookie 关闭时首包应直接建会话")
         .unwrap();
     assert_eq!(&buffer, b"ping");
+}
+
+/// 构造一个伪造的 mux 级 cookie 包：conv(4 LE) + cmd=90 + kind + blob。
+/// 长度与真实 cookie 包一致（`COOKIE_PACKET_LEN`），用于触发服务端处理路径。
+fn forged_cookie_packet(conv: u32, kind: u8) -> Vec<u8> {
+    let mut packet = vec![0u8; 6 + srcp_core::crypto::COOKIE_BLOB_LEN];
+    packet[..4].copy_from_slice(&conv.to_le_bytes());
+    packet[4] = 90; // COOKIE_CMD
+    packet[5] = kind;
+    packet
+}
+
+/// 审计项 ①：服务端不回显伪造的 cookie 挑战包。
+///
+/// 服务端只验证 `COOKIE_RETRY`；收到 `kind=1`（挑战）应直接丢弃、不回包。修复前
+/// 服务端会把任何 `cmd=90`/`kind=1` 包原样回显为 `kind=2`，构成对伪造源的反射面。
+#[tokio::test]
+async fn server_does_not_echo_forged_cookie_challenge() {
+    let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap(), cookie_server_options())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&forged_cookie_packet(4242, 1), address)
+        .await
+        .unwrap();
+
+    let mut buffer = vec![0u8; 128];
+    assert!(
+        timeout(Duration::from_millis(500), socket.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "服务端不应回显伪造的挑战包（kind=1）"
+    );
+    std::mem::forget(listener);
+}
+
+/// 审计项 ②：cookie 开启时，已封禁 IP 的首包直接丢弃，不回挑战。
+///
+/// 修复前 `admit` 只在 `create_session` 检查，已封禁 IP 会先收到 cookie 挑战回应，
+/// 与 ADR-0020 第 8 条「已封禁 IP 的包直接丢弃」不符。
+#[tokio::test]
+async fn blocked_ip_gets_no_cookie_challenge() {
+    let deny: super::mux::Admit = Arc::new(|_| false);
+    let listener = KcpListener::bind_with_admission(
+        "127.0.0.1:0".parse().unwrap(),
+        cookie_server_options(),
+        Some(deny),
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&push_packet(5555, b"x"), address)
+        .await
+        .unwrap();
+
+    let mut buffer = vec![0u8; 128];
+    assert!(
+        timeout(Duration::from_millis(500), socket.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "已封禁 IP 不应收到 cookie 挑战"
+    );
+    std::mem::forget(listener);
+}
+
+/// 审计项 ③（服务端路径）：会话任务无法启动（configure 失败）时，会话表与 per_ip
+/// 计数必须清理，不得泄漏容量。
+///
+/// configure 失败在正常参数校验下不可达，这里用 test-only 开关强制触发；首包经
+/// `create_session` 建会话后 `spawn` 失败，应走 `finish` 清理（修复前只 `close_now`，
+/// 会话表项与 per_ip 残留）。
+#[tokio::test]
+async fn failed_server_session_spawn_does_not_leak_capacity() {
+    let listener = KcpListener::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        KcpServerOptions {
+            kcp: KcpOptions {
+                force_configure_error: true,
+                ..KcpOptions::default()
+            },
+            max_sessions: 4,
+            max_sessions_per_ip: 2,
+            ..KcpServerOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let address = listener.local_addr().unwrap();
+
+    // cookie 关闭（默认），首包即触发 create_session；configure 失败 → finish 清理。
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket
+        .send_to(&push_packet(9001, b"x"), address)
+        .await
+        .unwrap();
+    // 给 recv_loop 足够时间处理首包（环回处理远快于此）。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let local_ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    assert_eq!(
+        listener.session_count(),
+        0,
+        "configure 失败的会话不应残留在会话表（审计项 ③）"
+    );
+    assert_eq!(
+        listener.per_ip_count(local_ip),
+        0,
+        "configure 失败的会话不应残留 per_ip 计数（审计项 ③）"
+    );
+    std::mem::forget(listener);
+}
+
+/// 审计项 ③（客户端路径）：configure 失败时 `connect` 返回错误，且会话不残留。
+///
+/// 与上一条共用 `spawn` 的清理逻辑，这里直接观测 `add_client` 的返回值与会话表。
+#[tokio::test]
+async fn failed_client_session_spawn_returns_error_and_cleans_up() {
+    let connector = KcpConnector::new(
+        "127.0.0.1:9".parse().unwrap(),
+        KcpOptions {
+            force_configure_error: true,
+            ..KcpOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(connector.session_count(), 0, "初始会话表应为空");
+    assert!(
+        connector.connect().is_err(),
+        "configure 失败时 connect 应返回错误"
+    );
+    assert_eq!(
+        connector.session_count(),
+        0,
+        "spawn 失败的会话不应残留会话表（审计项 ③）"
+    );
 }

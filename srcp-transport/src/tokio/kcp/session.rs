@@ -135,11 +135,14 @@ impl KcpSession {
         }))
     }
 
-    pub(crate) fn spawn(self: &Arc<Self>) {
+    pub(crate) fn spawn(self: &Arc<Self>) -> io::Result<()> {
         let mut kcp = Kcp::new_stream(self.conv, self.sink.clone());
-        if self.options.configure(&mut kcp).is_err() {
-            self.close_now();
-            return;
+        if let Err(error) = self.options.configure(&mut kcp) {
+            // 会话此时已入 mux 会话表并计过 per_ip；必须走 finish 清理表项与
+            // 计数，否则泄漏（审计项 ③）。configure 失败在当前参数校验下不可达，
+            // 这里是防御性清理。
+            self.finish();
+            return Err(error);
         }
         let _ = kcp.update(now_millis());
         let input_rx = lock(&self.input_rx).take();
@@ -147,6 +150,7 @@ impl KcpSession {
         if let (Some(input_rx), Some(command_rx)) = (input_rx, command_rx) {
             tokio::spawn(Arc::clone(self).run(kcp, input_rx, command_rx));
         }
+        Ok(())
     }
 
     pub(crate) fn take_data_rx(&self) -> Option<mpsc::Receiver<Vec<u8>>> {

@@ -165,6 +165,14 @@ impl KcpMux {
             return None;
         }
 
+        // 已封禁 IP 直接丢弃：不建会话、也不回 cookie 挑战（审计项 ②，
+        // 对齐 ADR-0020 第 8 条）。挑战签发前先查 admit，避免向已封禁源回包。
+        if let Some(admit) = &self.admit
+            && !admit(peer.ip())
+        {
+            return None;
+        }
+
         // cookie 门控（ADR-0021）：启用时首包只回挑战、不建会话、不分配缓冲；
         // 客户端回显并验证通过后才建会话。伪造源收不到挑战、无法回显，拿不到会话。
         if let Some(sealer) = &self.cookie {
@@ -191,8 +199,13 @@ impl KcpMux {
             .expect("cookie 包长度已校验");
         match kind {
             COOKIE_CHALLENGE => {
-                // 客户端：原样回显 cookie，无需密钥、无需存储。
-                Some(build_cookie_packet(conv, COOKIE_RETRY, blob))
+                // 客户端：原样回显 cookie，无需密钥、无需存储。服务端不回显
+                // 挑战（只验证回显），避免向伪造源反射包（审计项 ①）。
+                if matches!(self.role, Role::Client) {
+                    Some(build_cookie_packet(conv, COOKIE_RETRY, blob))
+                } else {
+                    None
+                }
             }
             COOKIE_RETRY => {
                 // 服务端：验证 cookie 通过后才建会话。回显包不携带 PUSH 数据，
@@ -278,7 +291,10 @@ impl KcpMux {
             sessions.insert((peer, conv), session.clone());
             *lock(&self.per_ip).entry(peer.ip()).or_insert(0) += 1;
         }
-        session.spawn();
+        if session.spawn().is_err() {
+            // spawn 失败已在 finish 中清理会话表与 per_ip；不再喂包、不入 accept。
+            return;
+        }
         if let Some(packet) = feed {
             // 触发创建的首包必须喂给会话：否则对端的首个数据段被丢弃，
             // 要等 KCP 重传才能到达，握手与首包延迟一个 RTO（P1-5）。
@@ -299,6 +315,18 @@ impl KcpMux {
             return true;
         }
         lock(&self.per_ip).get(&ip).copied().unwrap_or(0) >= self.max_sessions_per_ip
+    }
+
+    /// 测试观测：当前会话表大小（审计项 ③ 泄漏验证用）。
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        lock(&self.sessions).len()
+    }
+
+    /// 测试观测：某 IP 的会话计数（审计项 ③ 泄漏验证用）。
+    #[cfg(test)]
+    pub(crate) fn per_ip_count(&self, ip: IpAddr) -> usize {
+        lock(&self.per_ip).get(&ip).copied().unwrap_or(0)
     }
 
     pub(crate) fn remove(&self, peer: SocketAddr, conv: u32) {
@@ -337,7 +365,10 @@ impl KcpMux {
                 sessions.insert((peer, conv), session.clone());
             }
             *lock(&self.per_ip).entry(peer.ip()).or_insert(0) += 1;
-            session.spawn();
+            if session.spawn().is_err() {
+                // spawn 失败已在 finish 中清理会话表与 per_ip；换下一个 conv 重试。
+                continue;
+            }
             return Ok(session);
         }
         Err(io::Error::new(
@@ -457,6 +488,12 @@ impl KcpConnector {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.mux.local)
     }
+
+    /// 测试观测：当前会话表大小（审计项 ③ 泄漏验证用）。
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.mux.session_count()
+    }
 }
 
 /// 服务端 KCP 监听器。
@@ -510,6 +547,18 @@ impl KcpListener {
     /// 本端 UDP 地址。
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.mux.local)
+    }
+
+    /// 测试观测：当前会话表大小（审计项 ③ 泄漏验证用）。
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.mux.session_count()
+    }
+
+    /// 测试观测：某 IP 的会话计数（审计项 ③ 泄漏验证用）。
+    #[cfg(test)]
+    pub(crate) fn per_ip_count(&self, ip: IpAddr) -> usize {
+        self.mux.per_ip_count(ip)
     }
 }
 
