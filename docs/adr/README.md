@@ -7,7 +7,7 @@
 | 项 | 内容 |
 |---|---|
 | **项目** | 透源 · SourcePierce（缩写 `srcp`） |
-| **文档状态** | 0001–0020 均已接受（0016 于 2026-11-26 定稿 P3 参数，2026-11-27 记录 P3 实现；0020 于 2026-11-28 定稿 P4 KCP） |
+| **文档状态** | 0001–0020 均已接受（0016 于 2026-11-26 定稿 P3 参数，2026-11-27 记录 P3 实现；0020 于 2026-11-28 定稿 P4 KCP）；0021（KCP 无状态 cookie）为提议，待评审 |
 | **范围** | 内网穿透小程序：多协议传输、PROXY protocol、真实 IP 透传、加密压缩、双运行时 |
 | **语言** | Rust（edition 2024，MSRV 1.100 起） |
 | **部署前提** | 公网服务端具有公网 IP；内网客户端处于 NAT 之后，主动外连 |
@@ -48,6 +48,7 @@
 | 2026-11-27 | P3 实现：Tokio + QUIC 控制/数据连接、`listen_quic`、SNI 选证书、SPKI pin（公钥数组/`insecure`）、TCP/UDP 目标与出口 PP、QUIC 池上限 16、TLS 失败限速、QUIC E2E | ADR-0016、0010、0017、wire-v1、p0-usage |
 | 2026-11-28 | P4 实现：`kcp 0.5.3` sans-IO + 自建 UDP mux、`listen_kcp`、单 socket 多 conv、预认证/容量、KCP/QUIC 端口冲突校验、KCP 池上限 16、KCP E2E | ADR-0020、0005、0010、0019、wire-v1、p0-usage |
 | 2026-12-14 | P4 审计修复批次：KCP 会话关闭唤醒读取者、客户端写任务自持环拆除、KCP 独立握手配额 + 失败记账后移 + 错误帧单发（止血版）、新会话首包喂入、O(1) 每 IP 容量计数、有界 data_tx/snd_queue、迟到 Data/Datagram 容忍（未知流丢弃不杀连接）、KCP 无 CRC 文案更正 | ADR-0020、0010、wire-v1 |
+| 2026-12-15 | 提出 ADR-0021（KCP 无状态 cookie 可达性预认证）与协议改动方案草案，状态「提议」，待评审 | ADR-0021、protocol/kcp-cookie-proposal |
 
 ## 索引
 
@@ -73,6 +74,7 @@
 | [0018](0018-udp-scope.md) | UDP 转发（v1 必选） | 已接受（P1 UDP v2 出口 PP） | 0005、0006、0012、0013、0015 |
 | [0019](0019-identity-token-namespace.md) | 服务端身份密钥、客户端 token 与 `user` 命名空间 | 已接受（2026-11-21 补 token_id 派生/入口模式/移除 allow_client） | 0011、0014、0016 |
 | [0020](0020-kcp-tokio-mux.md) | Tokio KCP：`kcp 0.5.3` sans-IO + 自建 UDP 复用 | 已接受 | 0005、0010、0011、0017、0019 |
+| [0021](0021-kcp-stateless-cookie.md) | KCP 新会话以无状态 cookie 做可达性预认证 | 提议 | 0005、0011、0016、0019、0020 |
 
 评审报告见 [docs/architecture/review-2026-11-19.md](../architecture/review-2026-11-19.md)；基线文档的 Crate 结构 / Feature 组织 / 配置示例见 [基线附录](../architecture/baseline-appendix.md)；帧与握手的字节布局见 [Wire Protocol v1 草案](../protocol/wire-v1.md)。
 
