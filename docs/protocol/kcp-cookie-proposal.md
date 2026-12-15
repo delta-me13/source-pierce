@@ -53,7 +53,7 @@ KCP 固定头（`kcp::KCP_OVERHEAD`）没有承载 cookie 的字段，`cmd` 位�
 ```
 
 - `CookieChallenge` / `CookieRetry` 为 mux 级小帧（数十字节），不含 KCP 会话状态。
-- 服务端 `KcpMux::handle_datagram` 在「无会话 + 首包 `PUSH(sn=0)`」分支处插入 cookie 门控；`admit` 与容量检查保留在 cookie 验证**通过之后**。
+- 服务端 `KcpMux::handle_datagram` 在「无会话 + 首包 `PUSH(sn=0)`」分支处插入 cookie 门控：`admit` 在**挑战签发前**检查（封禁 IP 完全不回包，审计项 ②）；cookie 验证通过后建会话时再复核 admit 与容量。
 - 客户端 `KcpConnector` 识别 `CookieChallenge` 即原样回显（无存储、无密钥，Q6 已拍板）；服务端验证通过后才建会话，首包由客户端 KCP 重传送达。
 
 **方案 B（降级备选）**：cookie 走应用握手（新增预 `Hello` 帧或 `Hello` 扩展字段），仍先建 `KcpSession`，握手验证 cookie 后才准入/入 accept。实现较简，但每个伪造源仍分配一个会话缓冲，只减轻、不根治耗尽。
@@ -62,13 +62,13 @@ KCP 固定头（`kcp::KCP_OVERHEAD`）没有承载 cookie 的字段，`cmd` 位�
 
 - **`srcp-core`**：新增 `CookieSealer`（密钥持有、轮换、`Seal`/`Unseal`、有效期），纯密码学、sans-IO、双运行时共用（对齐 ADR-0017）。
 - **`srcp-transport`（KCP mux）**：用 core 的 `CookieSealer` 做可达性门控；mux 级 cookie 包的编解码。**传输层不解析应用帧**，cookie 包是传输构造，不违反 ADR-0003。
-- **`srcp-server` / `srcp-client`**：注入 cookie 密钥与策略（是否强制、有效期、轮换周期）；客户端回显逻辑。
-- **配置**：`[server.kcp]` 增 `cookie_required`（默认值待定）、`cookie_ttl`、轮换周期；cookie 密钥文件与身份私钥/token 文件分离。
+- **`srcp-server` / `srcp-client`**：服务端注入 cookie 开关与有效期（`KcpServerOptions`）；轮换周期为内部参数（默认 300 s，未暴露给运维）；客户端只做挑战回显（无密钥、无策略注入）。
+- **配置**：`[server.kcp]` 增 `cookie`（默认开启）与 `cookie_ttl_secs`（缺省 30，1..=600，不超过密钥保留窗口）；cookie 密钥当前为进程内随机密钥（无密钥文件，重启后全部重新挑战），持久化密钥文件留作后续。
 
 ## 6. 兼容性与迁移
 
 - v1 尚未发布（ADR-0011 后果节）：可直接纳入、无回退负担；P4 既有进程与新版需同步升级（与既有「P0 与 P1 不互通」的处理一致）。
-- 若需渐进：`cookie_required` 开关。关闭时维持现状（止血版），开启时强制 cookie。**「关闭 = 不防会话耗尽」必须写入运维文档**，避免误以为默认安全。
+- 若需渐进：`cookie` 开关。关闭时维持现状（止血版），开启时强制 cookie。**「关闭 = 不防会话耗尽」必须写入运维文档**，避免误以为默认安全。
 - 旧客户端遇强制 cookie 会握不上手——属预期，需运维同步升级。
 
 ## 7. 测试计划
