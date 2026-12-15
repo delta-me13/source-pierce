@@ -35,6 +35,8 @@ KCP_PP_TUNNEL_PORT="${KCP_PP_TUNNEL_PORT:-27143}"
 KCP_SHARED_PORT="${KCP_SHARED_PORT:-27150}"
 KCP_SHARED_A_PORT="${KCP_SHARED_A_PORT:-27151}"
 KCP_SHARED_B_PORT="${KCP_SHARED_B_PORT:-27152}"
+KCP_NO_COOKIE_CONTROL_PORT="${KCP_NO_COOKIE_CONTROL_PORT:-27160}"
+KCP_NO_COOKIE_ECHO_TUNNEL_PORT="${KCP_NO_COOKIE_ECHO_TUNNEL_PORT:-27161}"
 
 native_path() {
     case "$(uname -s)" in
@@ -77,10 +79,12 @@ KCP_CLIENT_PID=""
 KCP_SHARED_SERVER_PID=""
 KCP_SHARED_CLIENT_A_PID=""
 KCP_SHARED_CLIENT_B_PID=""
+KCP_NO_COOKIE_SERVER_PID=""
+KCP_NO_COOKIE_CLIENT_PID=""
 TARGET_PID=""
 
 cleanup() {
-    for pid in "$KCP_SHARED_CLIENT_B_PID" "$KCP_SHARED_CLIENT_A_PID" "$KCP_SHARED_SERVER_PID" "$KCP_CLIENT_PID" "$KCP_SERVER_PID" "$QUIC_SHARED_CLIENT_B_PID" "$QUIC_SHARED_CLIENT_A_PID" "$QUIC_SHARED_SERVER_PID" "$QUIC_CLIENT_PID" "$QUIC_SERVER_PID" "$CLIENT_PID" "$SERVER_PID" "$TARGET_PID"; do
+    for pid in "$KCP_NO_COOKIE_SERVER_PID" "$KCP_NO_COOKIE_CLIENT_PID" "$KCP_SHARED_CLIENT_B_PID" "$KCP_SHARED_CLIENT_A_PID" "$KCP_SHARED_SERVER_PID" "$KCP_CLIENT_PID" "$KCP_SERVER_PID" "$QUIC_SHARED_CLIENT_B_PID" "$QUIC_SHARED_CLIENT_A_PID" "$QUIC_SHARED_SERVER_PID" "$QUIC_CLIENT_PID" "$QUIC_SERVER_PID" "$CLIENT_PID" "$SERVER_PID" "$TARGET_PID"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
         fi
@@ -451,6 +455,72 @@ wait_log "$TMP/client-kcp.log" "数据连接 conn=" 4 240
     --echo-port "$KCP_ECHO_TUNNEL_PORT" \
     --proxy-port "$KCP_PP_TUNNEL_PORT" \
     --udp-port "$KCP_UDP_TUNNEL_PORT"
+
+echo "== KCP cookie=false：止血版行为端到端（首包即建会话，无挑战往返）=="
+cat >"$TMP/server-kcp-nocookie.toml" <<EOF
+[server]
+public_listen = "127.0.0.1"
+
+[server.kcp]
+cookie = false
+
+[[server.identity]]
+id = "k1"
+key = "$TMP_NATIVE/keys/server-k1.key"
+listen_kcp = "127.0.0.1:$KCP_NO_COOKIE_CONTROL_PORT"
+
+[[server.token]]
+secret = "$TOKEN"
+identity = "k1"
+client_id = "office-a"
+users = ["alice"]
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "echo"
+proto = "tcp"
+remote_port = $KCP_NO_COOKIE_ECHO_TUNNEL_PORT
+EOF
+
+cat >"$TMP/client-kcp-nocookie.toml" <<EOF
+[client]
+server = "127.0.0.1:$KCP_NO_COOKIE_CONTROL_PORT"
+transport = "kcp"
+server_public_key = "$TMP_NATIVE/keys/server-k1.pub"
+token = "$TOKEN"
+data_connections = 1
+zstd = true
+
+[[client.tunnel]]
+user = "alice"
+name = "echo"
+target = "127.0.0.1:$ECHO_TARGET_PORT"
+EOF
+
+"$SERVER_BIN" --config "$TMP_NATIVE/server-kcp-nocookie.toml" >"$TMP/server-kcp-nocookie.log" 2>&1 &
+KCP_NO_COOKIE_SERVER_PID=$!
+wait_log "$TMP/server-kcp-nocookie.log" "KCP 控制监听"
+"$CLIENT_BIN" --config "$TMP_NATIVE/client-kcp-nocookie.toml" >"$TMP/client-kcp-nocookie.log" 2>&1 &
+KCP_NO_COOKIE_CLIENT_PID=$!
+wait_log "$TMP/client-kcp-nocookie.log" "注册完成"
+wait_log "$TMP/client-kcp-nocookie.log" "数据连接 conn=" 1
+"$PYTHON" - "$KCP_NO_COOKIE_ECHO_TUNNEL_PORT" <<'PYEOF'
+import socket
+import sys
+
+port = int(sys.argv[1])
+with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+    sock.sendall(b"nocookie-echo")
+    data = sock.recv(1024)
+assert data == b"nocookie-echo", f"echo 不匹配：{data!r}"
+print("kcp cookie=false echo ok")
+PYEOF
+kill "$KCP_NO_COOKIE_SERVER_PID" "$KCP_NO_COOKIE_CLIENT_PID" 2>/dev/null || true
+wait "$KCP_NO_COOKIE_SERVER_PID" 2>/dev/null || true
+wait "$KCP_NO_COOKIE_CLIENT_PID" 2>/dev/null || true
+KCP_NO_COOKIE_SERVER_PID=""
+KCP_NO_COOKIE_CLIENT_PID=""
 
 echo "== QUIC 传输：控制连接 + 2 条数据连接 + TCP/UDP + 出口 PP v2 =="
 cat >"$TMP/server-quic.toml" <<EOF
