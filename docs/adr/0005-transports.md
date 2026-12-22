@@ -37,6 +37,8 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 > 2026-12-15 P5 第一步：Compio 后端已打通 TCP 控制注册与数据连接池（固定 `N`，TCP 转发）。2026-12-22 补齐共享握手/`Attach` 失败限速、未实现 PP/`auto`/多公钥配置的 fail-closed 启动门禁、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空。UDP 转发、入口/出口 PP、`auto` 扩缩、QUIC/KCP 仍在 P5 后续/P6（`compio-quic` 与 Compio KCP 尚未接入）。
 >
 > 2026-12-22 评审修复：`GoAway{scale_down}` 排空改为不阻塞帧循环（Tokio/Compio 服务端）；Compio 接收窗口信用绑定入队租约、对端 RST 立即取消 writer、writer 失败通知中继、`Open` 到达即登记流并缓冲 `OpenAck` 前 `Data`；共享限速对 IPv4-mapped 地址归一化；控制连接退避按稳定 10 s 重置。Compio 与 Tokio 的 TCP 互通已由 `tests/e2e_compio_interop.sh` 双向验证。
+>
+> 2026-12-22 CI 修复：Linux 上 `compio-driver` 在未启用 `io-uring`/`polling` feature 时会编译为 stub 驱动，首次 I/O 即 panic；workspace 为 `compio` 启用 `io-uring` + `polling`，Linux 优先 io-uring、不可用时回退 polling，Windows 仍使用 IOCP。
 
 ## 备选方案
 

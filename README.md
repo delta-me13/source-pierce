@@ -64,6 +64,7 @@ CARGO_TARGET_DIR=target-compio cargo build -p srcp-server -p srcp-client \
 ```
 
 Compio 二进制当前支持 TCP（控制连接握手/注册/心跳 + 固定 `N` 数据连接池 + TCP 隧道双向转发 + 握手/`Attach` 失败限速 + Ctrl+C 优雅关闭/`GoAway{scale_down}` 排空）。
+Linux 上 Compio 优先使用 io-uring，不可用时回退 polling；Windows 使用 IOCP。
 客户端 `transport` 须为 `tcp`；服务端只使用 `listen_tcp`（至少需要一个 TCP 控制地址），
 UDP 隧道会被跳过；数据连接池只支持固定 `N`（受服务端上限收敛）；入口/出口 PP、`auto`、
 多公钥等尚未实现的配置会在启动时显式报错。详见[使用说明](docs/p0-usage.md)的「Compio 后端」一节。

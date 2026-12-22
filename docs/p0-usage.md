@@ -43,6 +43,10 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
 
 - 后端在编译期互斥：换后端 = 重新构建并换二进制，配置里没有 `backend` 字段；
   可用 `--version` 确认二进制编译进去的后端（`backend = compio`）。
+- **平台驱动**：Linux 使用 io-uring，创建失败或所需 opcode 不受支持时自动回退到 polling
+  （fusion）；Windows 使用 IOCP。workspace 为 `compio` 启用了 `io-uring` + `polling`
+  feature；若自行以 `default-features = false` 且不带这两个 feature 构建 Compio 依赖，
+  Linux 上会落到 stub 驱动并在首次 I/O 时 panic（`Stub driver does not support any operations`）。
 - 服务端只监听 `listen_tcp`，**至少一个 identity 配置 `listen_tcp`**；仅配置
   `listen_kcp`/`listen_quic` 时启动报「没有可监听的 TCP 控制地址」；
   `proto = "udp"` 的隧道会被跳过并打印提示，不会绑定其 `remote_port`；

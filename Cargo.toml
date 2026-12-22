@@ -38,7 +38,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 time = "0.3"
 
 tokio = { version = "1", default-features = false }
-compio = { version = "0.19", default-features = false }
+# Linux 需要真实驱动：io-uring 优先，不可用时回退到 polling（fusion）
+compio = { version = "0.19", default-features = false, features = ["io-uring", "polling"] }
 futures-channel = "0.3"
 futures-util = "0.3"
 ctrlc = "3"
