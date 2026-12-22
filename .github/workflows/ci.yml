@@ -45,6 +45,10 @@ jobs:
       - run: bash tests/e2e_compio_interop.sh
       # 多公钥轮换回退：Compio↔Compio、Tokio↔Tokio 与两个跨后端组合
       - run: bash tests/e2e_compio_rotation.sh
+      # 跨后端 QUIC 互通：Tokio↔Compio 两个方向（控制 + 2 数据连接 + echo）
+      - run: bash tests/e2e_compio_quic_interop.sh
+      # Compio + QUIC：控制/数据连接、echo、出口 PP、SNI 共享端口、优雅关闭重启重连、auto+多公钥 pin
+      - run: bash tests/e2e_compio_quic.sh
 
   e2e:
     runs-on: ubuntu-latest

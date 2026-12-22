@@ -22,10 +22,15 @@ tokio-backend = [
 ]
 compio-backend = [
     "srcp-transport/compio-backend",
+    "srcp-transport/quic",
     "dep:compio",
     "dep:futures-channel",
     "dep:futures-util",
     "dep:ctrlc",
+    "dep:rcgen",
+    "dep:time",
+    "dep:rustls-pki-types",
+    "dep:x509-cert",
 ]
 
 [dependencies]

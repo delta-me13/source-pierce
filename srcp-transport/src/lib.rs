@@ -19,9 +19,6 @@ compile_error!("srcp-transport: 必须启用 tokio-backend 或 compio-backend �
 #[cfg(not(any(feature = "tcp", feature = "quic", feature = "kcp")))]
 compile_error!("srcp-transport: 至少启用 tcp、quic 或 kcp 传输");
 
-#[cfg(all(feature = "quic", feature = "compio-backend"))]
-compile_error!("srcp-transport: quic 目前只接入了 tokio-backend（P3）");
-
 #[cfg(all(feature = "kcp", feature = "compio-backend"))]
 compile_error!("srcp-transport: kcp 目前只接入了 tokio-backend（P4）");
 
@@ -44,7 +41,7 @@ pub use backend::BACKEND;
 pub use backend::Notify;
 #[cfg(feature = "tokio-backend")]
 pub use backend::{FramedRead, FramedStream, FramedWrite};
-#[cfg(all(feature = "compio-backend", feature = "tcp"))]
+#[cfg(all(feature = "compio-backend", any(feature = "tcp", feature = "quic")))]
 pub use backend::{FramedRead, FramedStream, FramedWrite};
 #[cfg(feature = "kcp")]
 pub use backend::{
@@ -57,7 +54,7 @@ pub use backend::{
 pub use backend::{Listener, Stream, accept, connect, spawn_connection};
 #[cfg(feature = "quic")]
 pub use backend::{
-    QuicClientOptions, QuicConnector, QuicIdentity, QuicListener, QuicServerOptions,
+    QuicClientOptions, QuicConnector, QuicIdentity, QuicInfo, QuicListener, QuicServerOptions,
     bind_quic_server, bind_quic_server_with, bind_quic_server_with_admission, connect_quic,
 };
 

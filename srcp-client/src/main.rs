@@ -2,7 +2,8 @@
 
 //! `srcp-client` 入口。
 //!
-//! Tokio 后端启用 TCP/QUIC/KCP；Compio 后端（P5 第一步）实现 TCP。
+//! Tokio 后端启用 TCP/QUIC/KCP；Compio 后端（P5）实现 TCP/QUIC，
+//! UDP 隧道与 KCP 尚未接入。
 
 mod config;
 

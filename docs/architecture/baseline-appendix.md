@@ -23,9 +23,9 @@ srcp/
 default = ["tcp"]
 tcp  = []
 kcp  = ["dep:kcp", "dep:ring"]
-quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
-tokio-backend  = ["dep:tokio", "dep:srcp-core"]
-compio-backend = ["dep:compio", "dep:srcp-core"]
+quic = ["dep:rustls", "dep:x509-cert", "dep:ring"]   # P3/P5：TLS 校验等公共依赖
+tokio-backend  = ["dep:tokio", "dep:srcp-core", "dep:quinn"]
+compio-backend = ["dep:compio", "dep:srcp-core", "dep:compio-quic", "dep:futures-channel", "dep:futures-util"]
 
 # srcp-server/Cargo.toml（服务端：Tokio 全传输）
 [dependencies]
@@ -65,7 +65,9 @@ target = "tcp://127.0.0.1:3306"
 |---|---|---|---|
 | 附录 A | `srcp-transport` 含 `TunnelStream` 抽象 | 改为 sans-IO `Session` + 每后端 driver | ADR-0017 |
 | 附录 B | `tokio-backend` 依赖 `proxy-protocol-rs` | 移除；`srcp-proxy` 改用 `proxy-header`，且不绑定运行时 | ADR-0015 |
-| 附录 B | 两个 backend feature 可独立启用 | **互斥**；同一二进制只能选一个，运行时不切换；`compio-backend` 现已接入 Compio + TCP 全链路（仅 TCP；握手限速、入口/出口 PP、`auto` 扩缩、多公钥回退与优雅关闭已补齐；UDP/QUIC/KCP 留待后续，非 TCP 传输启动时拒绝） | ADR-0017、ADR-0010 |
+| 附录 B | 两个 backend feature 可独立启用 | **互斥**；同一二进制只能选一个，运行时不切换；`compio-backend` 现已接入 Compio + TCP/QUIC（P5 完成）。TCP：控制连接、固定 `N`/`auto` 数据池、TCP 转发、入口/出口 PP、多公钥回退、优雅关闭已补齐；QUIC：`srcp-transport` 直接依赖锁定版本 `compio-quic 0.8.2`（与 `quinn` 同解析到 `quinn-proto 0.11.19`，分属不同构建），控制连接 + 固定 `N`/`auto` 数据池（上限 16）、自签证书 + SPKI pin/有效期、ALPN `srcp/1`、多 identity 按 SNI 共用端口、TCP 目标转发与出口 PP v1/v2、共享 `Limiter` 失败限速、`GoAway`/优雅关闭/退避。仍缺：Compio UDP 目标转发（UDP 隧道服务端跳过，客户端 `Open.proto=Udp` 回 `BadProto`）与 KCP（P6；`listen_kcp`/`transport="kcp"` 启动时 fail-closed）。评审修复、已知风险（预认证失败按 CIDR 聚合封禁桶、QUIC 优雅关闭为端点立即关闭 + 5 s 窗口等）与验证见 ADR-0016 P5 实施记录和 ADR-0010 的 2026-12-22 条目 | ADR-0017、ADR-0010、ADR-0016 |
+| 附录 B | `quic` 直接依赖 `quinn` | 拆分为运行时无关公共依赖（`quic = ["dep:rustls", "dep:x509-cert", "dep:ring"]`）与后端各自的 QUIC 库：`tokio-backend` 引入 `quinn`，`compio-backend` 直接引入 `compio-quic = "=0.8.2"`（`default-features = false, features = ["ring"]`）；同一构建只编译一条 QUIC 栈 | ADR-0016、ADR-0017 |
+| 附录 B | `compio-backend` 只引入 `compio` 与 `srcp-core` | 实际还引入 `dep:compio-quic`、`dep:futures-channel`、`dep:futures-util`；`compio` 依赖启用 `io-uring` + `polling` feature（Linux 优先 io-uring、失败回退 polling；Windows IOCP） | ADR-0016、ADR-0017、ADR-0010 |
 | 附录 C `[server]` | 只有监听地址 | 增加 `[[server.identity]]`、`[[server.token]]` 与 `[[server.tunnel]]`（`client_id` / `user` / `name` / `proto` / `remote_port`） | ADR-0014、ADR-0019 |
 | 附录 C `proxy_protocol_in` | `off \| v1 \| v2` | 开启时必须配 `trusted_proxies`，默认用独立端口 `listen_tcp_proxy_protocol` | ADR-0015 |
 | 附录 C `[client]` | 只有 `psk` / `compress` / `proxy_protocol_out` | 改为 `server_public_key` + `token`（`token_id` 由 token 计算）；增加 `data_connections`（N 或 `auto`）与 `[client.pool]`；每条隧道增加 `user` | ADR-0014、ADR-0016、ADR-0019 |

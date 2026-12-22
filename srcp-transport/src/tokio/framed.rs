@@ -35,6 +35,12 @@ impl FramedStream {
         write_frame_impl(&mut self.stream, frame).await
     }
 
+    /// 关闭写方向：QUIC 上先 finish 并等待对端确认，再关闭连接；
+    /// 用于握手失败后确保 `HandshakeError` 等尾帧已送达再释放流。
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.stream.shutdown().await
+    }
+
     /// 拆成读半端与写半端，读缓冲保留在读半端。
     pub fn into_split(self) -> (FramedRead, FramedWrite) {
         let (reader, writer) = self.stream.into_split();

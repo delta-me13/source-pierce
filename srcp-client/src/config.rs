@@ -530,18 +530,17 @@ impl Config {
             .find(|tunnel| tunnel.user == user && tunnel.name == name)
     }
 
-    /// Compio + TCP 后端的能力门禁。
+    /// Compio 后端的能力门禁。
     ///
-    /// 出口 PROXY protocol v1/v2、`data_connections = "auto"` 扩缩与 TCP
-    /// 多公钥回退均已实现，配置加载阶段的合法性校验同样适用于 Compio；
-    /// 仅剩非 TCP 传输（QUIC/KCP）尚未接入，必须 fail-closed 拒绝。
+    /// TCP 与 QUIC 均已接入：出口 PROXY protocol v1/v2、`data_connections =
+    /// "auto"` 扩缩、TCP 多公钥回退、QUIC 的 `server_name` / `insecure` /
+    /// 多公钥 pin、`zstd` 等选项全部放行；配置加载阶段的合法性校验（含
+    /// QUIC/KCP 的连接池截断）同样适用于 Compio。仅 KCP 尚未接入 Compio，
+    /// 必须 fail-closed 拒绝。
     #[cfg(feature = "compio-backend")]
-    pub fn validate_compio_tcp(&self) -> Result<()> {
-        if self.transport != Transport::Tcp {
-            bail!(
-                "Compio 后端只支持 TCP 传输（transport = {:?}）；QUIC/KCP 请改用 Tokio 后端",
-                self.transport
-            );
+    pub fn validate_compio(&self) -> Result<()> {
+        if self.transport == Transport::Kcp {
+            bail!("Compio 后端只支持 TCP/QUIC 传输；KCP 请改用 Tokio 后端");
         }
         Ok(())
     }
@@ -654,7 +653,7 @@ mod tests {
         );
     }
 
-    /// 构造一份最小的 Compio 客户端配置（仅 TCP 隧道、固定数据连接数）。
+    /// 构造一份最小的 Compio 客户端配置（TCP 传输、单把公钥、固定数据连接数）。
     #[cfg(feature = "compio-backend")]
     fn compio_client_fixture() -> Config {
         let rng = ring::rand::SystemRandom::new();
@@ -697,7 +696,7 @@ mod tests {
             zstd: true,
             kcp: KcpOptions::default(),
         };
-        config.validate_compio_tcp().expect("纯 TCP 固定池应放行");
+        config.validate_compio().expect("纯 TCP 固定池应放行");
         config
     }
 
@@ -709,29 +708,98 @@ mod tests {
         // 出口 PP v1/v2 已实现，必须放行（不能静默按 off 处理）。
         for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
             config.tunnels[0].proxy_protocol = version;
-            config.validate_compio_tcp().expect("出口 PP 应放行");
+            config.validate_compio().expect("出口 PP 应放行");
         }
         config.tunnels[0].proxy_protocol = ProxyProtocol::Off;
 
         // auto 池扩缩已实现。
         config.data_connections = DataConnections::Auto;
-        config.validate_compio_tcp().expect("auto 池应放行");
+        config.validate_compio().expect("auto 池应放行");
         config.data_connections = DataConnections::Fixed(2);
 
         // TCP 多公钥回退已实现。
         config.public_keys.push(config.public_key);
-        config.validate_compio_tcp().expect("多公钥应放行");
+        config.validate_compio().expect("多公钥应放行");
         config.public_keys.truncate(1);
 
-        // QUIC/KCP 传输仍未接入，必须拒绝。
-        for transport in [Transport::Quic, Transport::Kcp] {
-            config.transport = transport;
-            let error = config.validate_compio_tcp().expect_err("非 TCP 必须拒绝");
-            assert!(error.to_string().contains("TCP"), "{error}");
-        }
+        // KCP 传输仍未接入 Compio，必须 fail-closed 拒绝。
+        config.transport = Transport::Kcp;
+        let error = config.validate_compio().expect_err("KCP 必须拒绝");
+        assert!(error.to_string().contains("TCP/QUIC"), "{error}");
+        assert!(error.to_string().contains("KCP"), "{error}");
+
+        // QUIC 已接入 Compio，必须放行（详细选项见下一个测试）。
+        config.transport = Transport::Quic;
+        config.validate_compio().expect("QUIC 应放行");
 
         // 恢复为合法配置，确认门禁不是恒拒绝。
         config.transport = Transport::Tcp;
-        config.validate_compio_tcp().expect("合法配置应放行");
+        config.validate_compio().expect("合法配置应放行");
+    }
+
+    /// QUIC 已接入 Compio：`server_name`/`insecure`/多公钥 pin、`auto` 池、
+    /// 出口 PP 与 zstd 均放行；多公钥在 QUIC 下只作 pin，不做握手回退，但
+    /// 门禁不得因此拒绝。
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_accepts_quic_with_insecure_sni_multi_key_pin_and_auto_pool() {
+        let mut config = compio_client_fixture();
+        config.transport = Transport::Quic;
+        config.validate_compio().expect("QUIC 固定池应放行");
+
+        // 开发模式（跳过 pin 与有效期校验）必须放行，不能静默忽略。
+        config.insecure = true;
+        config.validate_compio().expect("QUIC insecure 应放行");
+        config.insecure = false;
+
+        // 自定义 SNI 必须放行。
+        config.server_name = "client.example.test".to_owned();
+        config.validate_compio().expect("QUIC 自定义 SNI 应放行");
+
+        // 多公钥：第一把用于握手身份，其余只作为证书 SPKI pin。
+        config.public_keys.push(config.public_key);
+        config.validate_compio().expect("QUIC 多公钥 pin 应放行");
+
+        // auto 池与固定池都应放行。
+        config.data_connections = DataConnections::Auto;
+        config.validate_compio().expect("QUIC auto 池应放行");
+
+        // 出口 PP v1/v2 与 zstd 在 QUIC 下同样放行。
+        for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
+            config.tunnels[0].proxy_protocol = version;
+            config.validate_compio().expect("QUIC 出口 PP 应放行");
+        }
+        config.tunnels[0].proxy_protocol = ProxyProtocol::Off;
+        config.zstd = false;
+        config.validate_compio().expect("QUIC 关闭 zstd 应放行");
+        config.zstd = true;
+        config.data_connections = DataConnections::Fixed(2);
+
+        // 同一份 QUIC 配置里 KCP 仍必须拒绝，且错误提示指向 Tokio。
+        config.transport = Transport::Kcp;
+        let error = config.validate_compio().expect_err("KCP 必须拒绝");
+        let message = error.to_string();
+        assert!(message.contains("TCP/QUIC"), "{message}");
+        assert!(message.contains("KCP"), "{message}");
+        assert!(message.contains("Tokio"), "{message}");
+    }
+
+    /// KCP 在 Compio 后端没有任何已接入路径，门禁必须始终 fail-closed；
+    /// 放行与否不能受 QUIC 相关选项影响。
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_rejects_kcp_regardless_of_other_options() {
+        let mut config = compio_client_fixture();
+        config.transport = Transport::Kcp;
+        for insecure in [false, true] {
+            config.insecure = insecure;
+            let error = config.validate_compio().expect_err("KCP 必须拒绝");
+            assert!(error.to_string().contains("KCP"), "{error}");
+        }
+        config.insecure = false;
+        config.public_keys.push(config.public_key);
+        config.data_connections = DataConnections::Auto;
+        let error = config.validate_compio().expect_err("KCP 必须拒绝");
+        assert!(error.to_string().contains("Tokio"), "{error}");
     }
 }

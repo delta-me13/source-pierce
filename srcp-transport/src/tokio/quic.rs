@@ -657,6 +657,19 @@ struct QuicShared {
     info: QuicInfo,
 }
 
+impl Drop for QuicShared {
+    fn drop(&mut self) {
+        // 流读写半端全部释放后，该 QUIC 连接没有存在的意义。若尚未关闭则主动
+        // 以应用错误码 0 关闭，避免服务端守卫任务持有的 Connection clone 让
+        // 被拒绝/已断开的连接一直挂到 60 s 空闲超时；正常关闭已有 close_reason，
+        // 不覆盖其原因。
+        if self.connection.close_reason().is_none() {
+            self.connection
+                .close(quinn::VarInt::from_u32(0), b"stream closed");
+        }
+    }
+}
+
 /// QUIC 双向流。
 pub struct QuicStream {
     shared: Arc<QuicShared>,
@@ -713,6 +726,21 @@ impl QuicStream {
                 send: self.send,
             },
         )
+    }
+
+    /// 结束写方向：等待对端确认已收完，再关闭连接。
+    ///
+    /// 用于未拆分帧流（握手阶段）在写完最后一帧（如 `HandshakeError`）后
+    /// 优雅关闭；直接 drop 会立即关闭连接并可能丢掉尚未发送的尾帧。
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        self.send
+            .finish()
+            .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error.to_string()))?;
+        let _ = timeout(SHUTDOWN_TIMEOUT, self.send.stopped()).await;
+        self.shared
+            .connection
+            .close(quinn::VarInt::from_u32(0), b"closed");
+        Ok(())
     }
 }
 
@@ -1128,6 +1156,45 @@ mod tests {
             let (_read, mut write) = stream.into_split();
             write.write_all(b"x").await.expect("写");
             write.shutdown().await.expect("关闭");
+        }
+        server.await.expect("服务端任务");
+    }
+
+    /// 回归：服务端丢弃已接受的流后，QUIC 连接必须及时关闭，而不是被单流守卫
+    /// 任务持有的 Connection clone 拖到 60 s 空闲超时；客户端读应立即结束。
+    #[tokio::test]
+    async fn dropping_accepted_stream_closes_connection_promptly() {
+        let identity = make_identity("a.srcp");
+        let pin = pin_of(&identity);
+        let listener =
+            bind_quic_server("127.0.0.1:0".parse().expect("地址"), server(vec![identity]))
+                .expect("绑定");
+        let address = listener.local_addr().expect("本地地址");
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("接受连接");
+            // 不读业务数据也不调用 shutdown，直接丢弃：模拟服务端拒绝路径。
+            drop(stream);
+        });
+        let mut client = timeout(
+            Duration::from_secs(5),
+            connect_quic(address, client("a.srcp", pin)),
+        )
+        .await
+        .expect("连接超时")
+        .expect("连接");
+        client.write_all(b"x").await.expect("写首字节");
+        let mut buffer = [0u8; 4];
+        let result = timeout(Duration::from_secs(2), client.read(&mut buffer))
+            .await
+            .expect("对端丢弃流后连接应及时关闭，读不应挂到 60 s 空闲超时");
+        match result {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+                ) => {}
+            other => panic!("丢弃流后客户端读应得到 EOF/正常关闭，实际：{other:?}"),
         }
         server.await.expect("服务端任务");
     }

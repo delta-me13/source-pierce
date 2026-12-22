@@ -2,9 +2,9 @@
 
 //! `srcp-server` 入口。
 //!
-//! Tokio 后端启用 TCP/QUIC/KCP；Compio 后端（P5 第一步）实现 TCP。
+//! Tokio 后端启用 TCP/QUIC/KCP；Compio 后端（P5）实现 TCP/QUIC，
+//! UDP 隧道与 KCP 尚未接入。
 
-#[cfg(feature = "tokio-backend")]
 mod cert;
 mod config;
 mod keygen;
@@ -53,7 +53,6 @@ fn run() -> Result<()> {
             Ok(())
         }
         Some("keygen") => keygen::keygen_cli(&args[1..]),
-        #[cfg(feature = "tokio-backend")]
         Some("cert") => cert::cert_cli(&args[1..]),
         Some("token") => {
             if args.len() != 1 {

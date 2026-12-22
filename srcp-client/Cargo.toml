@@ -18,6 +18,7 @@ tokio-backend = [
 ]
 compio-backend = [
     "srcp-transport/compio-backend",
+    "srcp-transport/quic",
     "dep:compio",
     "dep:futures-channel",
     "dep:futures-util",

@@ -1,14 +1,19 @@
-//! Compio 服务端运行时 —— P5 第一步：在 Tokio 之外打通第二个后端的 TCP 链路。
+//! Compio 服务端运行时 —— P5：在 Tokio 之外打通第二个后端的 TCP/QUIC 链路。
 //!
 //! 范围（与 [ADR-0010](../../../docs/adr/0010-roadmap.md) 的 P5 对应）：
 //!
 //! - TCP 控制连接：握手、`Register`/`RegisterAck`、`Ping`/`Pong`、`GoAway`；
+//! - QUIC 控制连接：同一控制面协议经 QUIC 承载，每条 QUIC 连接对应一条
+//!   双向流；共享监听地址按 SNI 选择 identity 证书（ADR-0016/0019）；
 //! - TCP 数据连接：握手、`Attach`、`Open`/`OpenAck`/`Data`/`WindowUpdate`/`Close`；
+//! - QUIC 数据连接：每条数据连接一条 QUIC 连接 + 一条双向流（每次数据连接
+//!   都重新做 TLS 与握手）；QUIC 下的数据连接池上限与 Tokio 版一致收敛到 16；
 //! - TCP 隧道访客转发：`Open` → 客户端 → 内网目标，双向 `Data` 中继；
 //! - 三层流控（流/连接窗口 + `WindowUpdate` 回填）与本地准入（`buffer_bytes`）。
 //!
 //! 已与 Tokio 共用运行时无关的握手限速器（[`crate::limiter`]）：半开握手槽、
-//! 按 CIDR 聚合的失败封禁；数据连接首帧 `Attach` 失败同样记账。
+//! 按 CIDR 聚合的失败封禁；数据连接首帧 `Attach` 失败同样记账；QUIC 控制
+//! 监听复用同一限速器记录握手失败并按来源 IP 做准入。
 //! 入口 PROXY protocol v1/v2（`trusted_proxies` 强制、可独立 `proxy_protocol_port`）
 //! 已与 Tokio 对齐；解析出的源/目的地址进入 `Open.src_addr`/`Open.dst_addr`。
 //!
@@ -16,7 +21,8 @@
 //! `GoAway{normal}`，有界排空 5 s）已与 Tokio 行为对齐。
 //!
 //! 暂未接入（留待 P5 后续批次，Tokio 后端 [runtime.rs](runtime.rs) 均已实现）：
-//! UDP 转发、QUIC/KCP；未实现的 UDP 隧道仍显式跳过并提示。
+//! UDP 隧道转发与 KCP 控制监听；UDP 隧道仍显式跳过并提示，KCP 配置由
+//! `Config::validate_compio` 在启动前 fail-closed 拒绝。
 //! 本文件与 Tokio 实现保持同构，便于逐项对齐。
 //!
 //! 与 Tokio 版的实现差异（Compio 约束所致）：
@@ -66,7 +72,8 @@ use srcp_core::session::{
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_transport::{
-    FramedRead, FramedStream, FramedWrite, Listener, Notify, Stream, accept, spawn_connection,
+    FramedRead, FramedStream, FramedWrite, Listener, Notify, QuicIdentity, QuicServerOptions,
+    Stream, accept, bind_quic_server_with_admission, spawn_connection,
 };
 
 use crate::config::{Config, Identity, Token, Tunnel};
@@ -94,7 +101,7 @@ pub fn run(config: Config) -> Result<()> {
 }
 
 async fn serve(config: Config) -> Result<()> {
-    config.validate_compio_tcp()?;
+    config.validate_compio()?;
     let app = Arc::new(App::new(config));
 
     // ADR-0014：公网隧道端口在启动时预绑定，失败即启动失败。
@@ -103,7 +110,7 @@ async fn serve(config: Config) -> Result<()> {
     for tunnel in &app.config.tunnels {
         if tunnel.proto != Proto::Tcp {
             eprintln!(
-                "隧道 {}/{} 是 UDP；Compio 后端第一步暂不支持 UDP，已跳过",
+                "隧道 {}/{} 是 UDP；Compio 后端暂不支持 UDP 隧道，已跳过",
                 tunnel.user, tunnel.name
             );
             continue;
@@ -135,7 +142,9 @@ async fn serve(config: Config) -> Result<()> {
     }
 
     // 同一地址的多个 identity 合并到一个监听器：按 Hello.key_id 选身份。
+    // QUIC 共享地址的监听器按 SNI 选证书（ADR-0016/0019），同样按地址分组。
     let mut tcp_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
+    let mut quic_groups: HashMap<SocketAddr, Vec<Arc<Identity>>> = HashMap::new();
     for identity in &app.config.identities {
         if let Some(address) = identity.listen_tcp {
             tcp_groups
@@ -143,9 +152,15 @@ async fn serve(config: Config) -> Result<()> {
                 .or_default()
                 .push(identity.clone());
         }
+        if let Some(address) = identity.listen_quic {
+            quic_groups
+                .entry(address)
+                .or_default()
+                .push(identity.clone());
+        }
     }
-    if tcp_groups.is_empty() {
-        bail!("没有可监听的 TCP 控制地址");
+    if tcp_groups.is_empty() && quic_groups.is_empty() {
+        bail!("没有可监听的 TCP/QUIC 控制地址");
     }
 
     let mut control_listeners = Vec::new();
@@ -160,7 +175,49 @@ async fn serve(config: Config) -> Result<()> {
                 .map(|id| id.id.clone())
                 .collect::<Vec<_>>()
         );
+        // `Listener::bind` 已返回统一的 `Listener` 枚举（TCP 变体）。
         control_listeners.push((listener, identities));
+    }
+    for (address, identities) in quic_groups {
+        // QUIC 按 SNI 选择证书：每个 identity 用自身私钥生成（或读取外部）
+        // 自签证书，再合并进同一地址的监听器。
+        let mut certificates = Vec::with_capacity(identities.len());
+        for identity in &identities {
+            let cert = crate::cert::identity_cert(identity)?;
+            println!(
+                "QUIC 证书 identity={} SNI={} pin={}",
+                identity.id,
+                cert.server_name,
+                crate::cert::pin_hex(identity)
+            );
+            certificates.push(QuicIdentity {
+                server_name: cert.server_name,
+                cert_der: cert.cert_der,
+                key_der: cert.key_der,
+            });
+        }
+        let limiter = app.limiter.clone();
+        let admission = app.limiter.clone();
+        let listener = bind_quic_server_with_admission(
+            address,
+            QuicServerOptions {
+                identities: certificates,
+                stream_window: app.config.stream_window,
+                connection_window: app.config.connection_window,
+            },
+            Arc::new(move |peer| limiter.record_failure(peer.ip())),
+            Arc::new(move |peer| !admission.is_blocked(peer.ip())),
+        )
+        .await
+        .with_context(|| format!("绑定 QUIC 控制端口 {address} 失败"))?;
+        println!(
+            "QUIC 控制监听 {address}，identity={:?}",
+            identities
+                .iter()
+                .map(|id| id.id.clone())
+                .collect::<Vec<_>>()
+        );
+        control_listeners.push((Listener::Quic(listener), identities));
     }
 
     for (tunnel, listener, ingress_pp) in tunnel_listeners {
@@ -185,7 +242,7 @@ async fn serve(config: Config) -> Result<()> {
         .detach();
     }
 
-    println!("Compio 服务端已启动（TCP）；按 Ctrl+C 优雅关闭");
+    println!("Compio 服务端已启动（TCP/QUIC）；按 Ctrl+C 优雅关闭");
     let (stop_tx, mut stop_rx) = mpsc::unbounded::<()>();
     ctrlc::set_handler(move || {
         let _ = stop_tx.unbounded_send(());
@@ -719,14 +776,14 @@ async fn run_control_listener(app: Arc<App>, listener: Listener, allowed: Arc<Ha
                 let app = app.clone();
                 let allowed = allowed.clone();
                 spawn_connection(async move {
-                    if let Err(error) = handle_connection(app, stream, peer, allowed).await {
+                    if let Err(error) = handle_connection(app, stream, allowed).await {
                         eprintln!("控制连接 {peer} 结束：{error:#}");
                     }
                 })
                 .detach();
             }
             Err(error) => {
-                eprintln!("TCP 控制端口 accept 失败：{error}");
+                eprintln!("控制监听 accept 失败：{error}");
                 time::sleep(Duration::from_millis(200)).await;
             }
         }
@@ -889,10 +946,13 @@ async fn read_proxy_header(
 async fn handle_connection(
     app: Arc<App>,
     stream: Stream,
-    peer: SocketAddr,
     allowed: Arc<HashSet<[u8; 16]>>,
 ) -> Result<()> {
-    let local = stream.local_addr().unwrap_or(peer);
+    // 在包装成 FramedStream（会 move stream）之前捕获传输类型与 QUIC 元数据。
+    let peer = stream.peer_addr();
+    let local = stream.local_addr();
+    let quic = stream.quic_info().cloned();
+    let framed_transport = stream.transport();
     // 与 Tokio 版一致：未认证连接占用共享握手槽，认证完成（读取首帧前）
     // 即释放；槽位耗尽或封禁时直接拒绝，不发送任何握手错误帧。
     let Some(permit) = app.limiter.begin_handshake(peer.ip(), false) else {
@@ -900,7 +960,7 @@ async fn handle_connection(
         return Ok(());
     };
     let mut framed = FramedStream::new(stream);
-    let link = match server_handshake(&app, &mut framed, &allowed).await {
+    let link = match server_handshake(&app, &mut framed, &allowed, framed_transport).await {
         Ok(value) => value,
         Err(failure) => {
             let HandshakeFailure {
@@ -911,17 +971,33 @@ async fn handle_connection(
                 app.limiter.record_failure(peer.ip());
                 eprintln!("连接 {peer} 握手失败：{error}");
                 send_handshake_error(&mut framed, &error).await;
+                // 先优雅关闭写方向（QUIC 上 finish 并等待对端确认），再 drop；
+                // 否则立即释放流会以 CONNECTION_CLOSE 丢弃刚写的 HandshakeError 尾帧。
+                let _ = framed.shutdown().await;
             } else {
                 eprintln!("连接 {peer} 握手预认证失败（不记账、不回应）：{error}");
             }
             return Err(anyhow::anyhow!("握手失败：{error}"));
         }
     };
-    println!(
-        "连接 {peer} 已认证：identity={}，key_id={}",
-        link.identity.id,
-        link.identity.public.key_id_hex()
-    );
+    // 与 Tokio 版一致：QUIC 连接打印含 conn_id/SNI/ALPN 的专用日志，
+    // TCP 连接保留通用已认证日志。
+    if let Some(info) = &quic {
+        println!(
+            "QUIC 连接 {peer} 已认证：conn_id={}，identity={}，key_id={}，SNI={}，ALPN={}",
+            info.conn_id,
+            link.identity.id,
+            link.identity.public.key_id_hex(),
+            info.server_name.as_deref().unwrap_or("<none>"),
+            info.alpn.as_deref().unwrap_or("<none>")
+        );
+    } else {
+        println!(
+            "连接 {peer} 已认证：identity={}，key_id={}",
+            link.identity.id,
+            link.identity.public.key_id_hex()
+        );
+    }
 
     let (mut read, write) = framed.into_split();
     let (seal, mut open) = link.codec.split();
@@ -963,6 +1039,7 @@ async fn handle_connection(
                 local,
                 max_frame,
                 link.buffer_bytes,
+                framed_transport,
             )
             .await
         }
@@ -1017,6 +1094,7 @@ async fn server_handshake(
     app: &Arc<App>,
     framed: &mut FramedStream,
     allowed: &HashSet<[u8; 16]>,
+    transport: Transport,
 ) -> Result<ServerLink, HandshakeFailure> {
     let hello_frame = read_handshake(framed)
         .await
@@ -1058,7 +1136,7 @@ async fn server_handshake(
     }
 
     let mut handshake = ServerHandshake::new(ServerConfig {
-        transport: Transport::Tcp,
+        transport,
         caps: Caps::from_bits(caps::ZSTD),
         required_caps: Caps::NONE,
         suites: vec![AeadAlgorithm::preferred(), other_suite()],
@@ -1249,6 +1327,7 @@ async fn handle_control(
     local: SocketAddr,
     _max_frame: u32,
     buffer_bytes: u32,
+    transport: Transport,
 ) -> Result<()> {
     let mut session: Option<Arc<Session>> = None;
     let mut registered: HashSet<(String, String)> = HashSet::new();
@@ -1270,6 +1349,7 @@ async fn handle_control(
         &mut registered,
         &register,
         buffer_bytes,
+        transport,
     );
     if let Ok(frame) = ack.to_frame()
         && !send_outbound(&tx, frame.frame_type(), 0, 0, frame.payload().to_vec())
@@ -1342,6 +1422,7 @@ async fn handle_control(
                             &mut registered,
                             &register,
                             buffer_bytes,
+                            transport,
                         );
                         if let Ok(frame) = ack.to_frame()
                             && !send_outbound(&tx, frame.frame_type(), 0, 0, frame.payload().to_vec())
@@ -1405,6 +1486,7 @@ fn register_batch(
     registered: &mut HashSet<(String, String)>,
     register: &Register,
     buffer_bytes: u32,
+    transport: Transport,
 ) -> RegisterAck {
     if let Some(existing) = session.as_ref()
         && existing.closed.load(Ordering::Relaxed)
@@ -1467,7 +1549,13 @@ fn register_batch(
         });
     }
 
-    let max_data_connections = app.config.max_data_connections_per_client;
+    // QUIC 每条数据连接 = 一条 QUIC 连接 + 一次 TLS/应用层握手，因此把池上限
+    // 收敛到 16，与 Tokio 版一致（不能只靠 RegisterAck 下发给客户端）。
+    let max_data_connections = if matches!(transport, Transport::Quic) {
+        app.config.max_data_connections_per_client.min(16)
+    } else {
+        app.config.max_data_connections_per_client
+    };
     if session.is_none() && entries.iter().any(|entry| entry.status.is_ok()) {
         *session = Some(app.create_session(&token.client_id, buffer_bytes, max_data_connections));
     }
@@ -1837,7 +1925,7 @@ async fn handle_visitor(
     // 入口 PP 解析到 destination 时优先使用（与 Tokio 一致）；否则取
     // accepted 的本地地址，最后回退到隧道配置。
     let dst_addr = dst_override
-        .or_else(|| stream.local_addr().ok())
+        .or(Some(stream.local_addr()))
         .or(local)
         .unwrap_or_else(|| SocketAddr::new(tunnel.bind, tunnel.remote_port));
     let (tx, mut rx) = mpsc::unbounded::<StreamEvent>();
@@ -2144,6 +2232,8 @@ mod tests {
     use srcp_core::flow::{CONNECTION_WINDOW, DEFAULT_BUFFER_BYTES, STREAM_WINDOW};
     use srcp_core::frame::{FrameDecoder, HEADER_LEN};
     use srcp_core::handshake::{ClientConfig, ClientHandshake};
+    use srcp_core::session::RegisterEntry;
+    use srcp_transport::{QuicClientOptions, QuicConnector, bind_quic_server};
 
     use crate::trust::TrustedProxies;
 
@@ -2300,9 +2390,10 @@ mod tests {
             });
             let (stream, peer) = accept(&listener).await.expect("接受连接");
             let mut framed = FramedStream::new(stream);
-            let link = server_handshake(&fixture.app, &mut framed, &fixture.allowed)
-                .await
-                .unwrap_or_else(|failure| panic!("握手应成功：{}", failure.error));
+            let link =
+                server_handshake(&fixture.app, &mut framed, &fixture.allowed, Transport::Tcp)
+                    .await
+                    .unwrap_or_else(|failure| panic!("握手应成功：{}", failure.error));
             assert_eq!(link.identity.id, fixture.identity.id);
             assert_eq!(link.token.client_id, fixture.token.client_id);
             assert_eq!(link.stream_window, STREAM_WINDOW);
@@ -2349,9 +2440,7 @@ mod tests {
             let app = fixture.app.clone();
             let allowed = fixture.allowed.clone();
             let task =
-                spawn_connection(
-                    async move { handle_connection(app, stream, peer, allowed).await },
-                );
+                spawn_connection(async move { handle_connection(app, stream, allowed).await });
             let result = time::timeout(Duration::from_secs(5), task)
                 .await
                 .expect("handle_connection 应结束")
@@ -2393,9 +2482,7 @@ mod tests {
             let app = fixture.app.clone();
             let allowed = fixture.allowed.clone();
             let task =
-                spawn_connection(
-                    async move { handle_connection(app, stream, peer, allowed).await },
-                );
+                spawn_connection(async move { handle_connection(app, stream, allowed).await });
             let result = time::timeout(Duration::from_secs(5), task)
                 .await
                 .expect("handle_connection 应结束")
@@ -2433,10 +2520,11 @@ mod tests {
             });
             let (stream, peer) = accept(&listener).await.expect("接受连接");
             let mut framed = FramedStream::new(stream);
-            let failure = server_handshake(&fixture.app, &mut framed, &fixture.allowed)
-                .await
-                .err()
-                .expect("未知身份应失败");
+            let failure =
+                server_handshake(&fixture.app, &mut framed, &fixture.allowed, Transport::Tcp)
+                    .await
+                    .err()
+                    .expect("未知身份应失败");
             assert!(!failure.mac_verified, "未知身份是 MAC 之前的失败");
             assert_eq!(failure.error, Error::UnknownIdentity);
             assert!(!fixture.app.limiter.failure_recorded(peer.ip()));
@@ -2473,10 +2561,11 @@ mod tests {
             });
             let (stream, peer) = accept(&listener).await.expect("接受连接");
             let mut framed = FramedStream::new(stream);
-            let failure = server_handshake(&fixture.app, &mut framed, &fixture.allowed)
-                .await
-                .err()
-                .expect("篡改 Auth 必须失败");
+            let failure =
+                server_handshake(&fixture.app, &mut framed, &fixture.allowed, Transport::Tcp)
+                    .await
+                    .err()
+                    .expect("篡改 Auth 必须失败");
             assert!(failure.mac_verified, "BadMac 是 MAC 之后的失败");
             fixture.app.limiter.record_failure(peer.ip());
             send_handshake_error(&mut framed, &failure.error).await;
@@ -2595,6 +2684,125 @@ mod tests {
     }
 
     const GIB_32: u32 = 32 * 1024 * 1024;
+
+    /// 构造一份带 1 个已授权 TCP 隧道的最小 App，用于 `register_batch` 回归。
+    fn register_app(max_data_connections: u16) -> (Arc<App>, Arc<Token>) {
+        let rng = SystemRandom::new();
+        let (key, _) = IdentityKey::generate(&rng).expect("生成身份");
+        let public = *key.public();
+        let secret = TokenSecret::new(vec![0x5au8; 32]).expect("生成 token 秘密");
+        let identity = Arc::new(Identity {
+            id: "test-identity".to_owned(),
+            key,
+            public,
+            listen_tcp: None,
+            listen_kcp: None,
+            listen_quic: None,
+            cert: None,
+        });
+        let token = Arc::new(Token {
+            client_id: "test-client".to_owned(),
+            identity: identity.id.clone(),
+            secret: secret.clone(),
+            users: vec!["alice".to_owned()],
+            enabled: true,
+            token_id: secret.token_id(),
+        });
+        let tunnel = Tunnel {
+            client_id: "test-client".to_owned(),
+            user: "alice".to_owned(),
+            name: "echo".to_owned(),
+            proto: Proto::Tcp,
+            remote_port: 18080,
+            bind: "127.0.0.1".parse().expect("回环地址"),
+            proxy_protocol: srcp_proxy::ProxyProtocol::Off,
+            proxy_protocol_port: None,
+            udp: crate::config::UdpConfig::default(),
+        };
+        let app = Arc::new(App::new(Config {
+            public_listen: "127.0.0.1".parse().expect("回环地址"),
+            identities: vec![identity],
+            tokens: vec![token.clone()],
+            tunnels: vec![tunnel],
+            max_data_connections_per_client: max_data_connections,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
+            max_client_buffer_bytes: DEFAULT_BUFFER_BYTES,
+            trusted_proxies: TrustedProxies::default(),
+            kcp: srcp_transport::KcpOptions::default(),
+            kcp_cookie: true,
+            kcp_cookie_ttl: Duration::from_secs(30),
+        }));
+        (app, token)
+    }
+
+    /// 回归：QUIC 控制连接注册时数据连接池上限必须收敛到 16（与 Tokio 版
+    /// 一致），TCP 保持配置值；低于 16 的配置不被放大。
+    #[test]
+    fn register_batch_caps_data_connections_for_quic() {
+        let register = Register {
+            entries: vec![RegisterEntry {
+                user: "alice".to_owned(),
+                name: "echo".to_owned(),
+                proto: Proto::Tcp,
+                remote_port: 0,
+            }],
+        };
+        let mut session = None;
+        let mut registered = HashSet::new();
+
+        let (app, token) = register_app(64);
+        let ack = register_batch(
+            &app,
+            &token,
+            &mut session,
+            &mut registered,
+            &register,
+            GIB_32,
+            Transport::Tcp,
+        );
+        assert!(ack.status.is_ok(), "TCP 注册应成功：{:?}", ack.status);
+        assert_eq!(ack.max_data_connections, 64, "TCP 保持配置值");
+        assert_eq!(
+            session.as_ref().map(|session| session.max_data_connections),
+            Some(64)
+        );
+
+        let (app, token) = register_app(64);
+        let mut session = None;
+        let mut registered = HashSet::new();
+        let ack = register_batch(
+            &app,
+            &token,
+            &mut session,
+            &mut registered,
+            &register,
+            GIB_32,
+            Transport::Quic,
+        );
+        assert!(ack.status.is_ok(), "QUIC 注册应成功：{:?}", ack.status);
+        assert_eq!(ack.max_data_connections, 16, "QUIC 池上限应收敛到 16");
+        assert_eq!(
+            session.as_ref().map(|session| session.max_data_connections),
+            Some(16),
+            "会话内记录的池上限也必须收敛"
+        );
+
+        let (app, token) = register_app(8);
+        let mut session = None;
+        let mut registered = HashSet::new();
+        let ack = register_batch(
+            &app,
+            &token,
+            &mut session,
+            &mut registered,
+            &register,
+            GIB_32,
+            Transport::Quic,
+        );
+        assert!(ack.status.is_ok(), "QUIC 注册应成功：{:?}", ack.status);
+        assert_eq!(ack.max_data_connections, 8, "低于 16 的配置不应被放大");
+    }
 
     fn test_data_connection(tx: mpsc::UnboundedSender<Outbound>) -> Arc<DataConnection> {
         Arc::new(DataConnection {
@@ -2877,6 +3085,112 @@ mod tests {
                 .expect_err("不受信任来源必须拒绝");
             assert!(error.to_string().contains("trusted_proxies"), "{error}");
             writer.join().expect("写线程");
+        });
+    }
+
+    /// 回归：QUIC 上 MAC 之后的握手失败必须让客户端收到 HandshakeError
+    /// 诊断帧（BadMac），不能因流释放顺序丢掉尾帧；随后连接及时关闭。
+    #[test]
+    fn quic_post_mac_failure_delivers_handshake_error_frame() {
+        let runtime = Runtime::new().expect("Compio 运行时");
+        runtime.block_on(async {
+            let fixture = handshake_app();
+            let cert = crate::cert::identity_cert(&fixture.identity).expect("生成 QUIC 证书");
+            let digest =
+                ring::digest::digest(&ring::digest::SHA256, fixture.identity.public.spki());
+            let mut pin = [0u8; 32];
+            pin.copy_from_slice(digest.as_ref());
+            let server_name = cert.server_name.clone();
+            let listener = bind_quic_server(
+                "127.0.0.1:0".parse().expect("地址"),
+                QuicServerOptions {
+                    identities: vec![QuicIdentity {
+                        server_name: cert.server_name,
+                        cert_der: cert.cert_der,
+                        key_der: cert.key_der,
+                    }],
+                    stream_window: STREAM_WINDOW,
+                    connection_window: CONNECTION_WINDOW,
+                },
+            )
+            .await
+            .expect("绑定 QUIC 监听器");
+            let address = listener.local_addr().expect("监听地址");
+            let app = fixture.app.clone();
+            let allowed = fixture.allowed.clone();
+            let server = spawn_connection(async move {
+                let stream = listener.accept().await.expect("接受 QUIC 连接");
+                let result = handle_connection(app, Stream::quic(stream), allowed).await;
+                assert!(result.is_err(), "篡改 Auth 的握手必须失败");
+            });
+
+            let connector = QuicConnector::new(
+                address,
+                QuicClientOptions {
+                    server_name,
+                    pins: vec![pin],
+                    insecure: false,
+                    stream_window: STREAM_WINDOW,
+                    connection_window: CONNECTION_WINDOW,
+                },
+            )
+            .await
+            .expect("创建 QUIC 连接器");
+            let quic_stream = time::timeout(Duration::from_secs(5), connector.connect(address))
+                .await
+                .expect("连接超时")
+                .expect("连接");
+            let mut framed = FramedStream::new(Stream::quic(quic_stream));
+            let rng = SystemRandom::new();
+            let mut config = client_config(fixture.identity.public, &fixture.token.secret);
+            config.transport = Transport::Quic;
+            let mut handshake = ClientHandshake::new(config).expect("客户端握手");
+            let hello = handshake.start(&rng).expect("Hello");
+            framed.write_frame(&hello).await.expect("写 Hello");
+            let ack = time::timeout(
+                Duration::from_secs(5),
+                framed.read_frame(MAX_HANDSHAKE_PAYLOAD as u32),
+            )
+            .await
+            .expect("等待 HelloAck 超时")
+            .expect("读取 HelloAck");
+            let auth = handshake.on_hello_ack(&ack).expect("Auth");
+            let mut wire = auth.encode();
+            wire[HEADER_LEN] ^= 1;
+            let mut decoder = FrameDecoder::new();
+            decoder.push(&wire);
+            let tampered = decoder
+                .next(MAX_HANDSHAKE_PAYLOAD as u32)
+                .expect("解码篡改 Auth")
+                .expect("篡改 Auth 应是一帧");
+            framed.write_frame(&tampered).await.expect("写篡改 Auth");
+            let error_frame = time::timeout(
+                Duration::from_secs(5),
+                framed.read_frame(MAX_HANDSHAKE_PAYLOAD as u32),
+            )
+            .await
+            .expect("等待 HandshakeError 超时")
+            .expect("应收到 HandshakeError 诊断帧（不能被连接关闭丢弃）");
+            assert_eq!(error_frame.frame_type(), FrameType::HandshakeError);
+            let diagnostic =
+                HandshakeError::decode(error_frame.payload()).expect("解码 HandshakeError");
+            assert_eq!(diagnostic.status, Status::BadMac);
+            let closed = time::timeout(
+                Duration::from_secs(3),
+                framed.read_frame(MAX_HANDSHAKE_PAYLOAD as u32),
+            )
+            .await
+            .expect("回应后连接应及时关闭");
+            let error = closed.expect_err("HandshakeError 之后应关闭连接");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            server.await.expect("handle_connection 任务不应 panic");
+            assert!(
+                fixture
+                    .app
+                    .limiter
+                    .failure_recorded("127.0.0.1".parse().expect("IP")),
+                "MAC 失败必须记账"
+            );
         });
     }
 }

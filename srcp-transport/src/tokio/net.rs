@@ -139,6 +139,17 @@ impl Stream {
         }
     }
 
+    /// 关闭写方向（用于握手失败后发送完最后一帧再关闭，避免丢弃尾帧）。
+    pub async fn shutdown(&mut self) -> io::Result<()> {
+        match &mut self.inner {
+            StreamInner::Tcp(stream) => stream.shutdown().await,
+            #[cfg(feature = "quic")]
+            StreamInner::Quic(stream) => stream.shutdown().await,
+            #[cfg(feature = "kcp")]
+            StreamInner::Kcp(stream) => stream.shutdown().await,
+        }
+    }
+
     /// 拆成读半端与写半端。
     pub fn into_split(self) -> (ReadHalf, WriteHalf) {
         let peer = self.peer;

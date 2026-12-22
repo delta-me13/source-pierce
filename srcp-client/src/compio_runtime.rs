@@ -1,9 +1,9 @@
-//! Compio 客户端运行时 —— P5 第一步：在 Tokio 之外打通第二个后端的 TCP 链路。
+//! Compio 客户端运行时 —— P5：与 Tokio 并行的第二个后端，已接入 TCP 与 QUIC 传输。
 //!
 //! 范围（与 [ADR-0010](../../../docs/adr/0010-roadmap.md) 的 P5 对应）：
 //!
-//! - TCP 控制连接：握手、`Register`/`RegisterAck`、`Ping`/`Pong`、`GoAway`、断线重连；
-//! - TCP 数据连接池（固定 `N`）：握手、`Attach`、`Open`/`OpenAck`/`Data`/`WindowUpdate`/`Close`；
+//! - TCP/QUIC 控制连接：握手、`Register`/`RegisterAck`、`Ping`/`Pong`、`GoAway`、断线重连；
+//! - TCP/QUIC 数据连接池（固定 `N` 或 `auto`）：握手、`Attach`、`Open`/`OpenAck`/`Data`/`WindowUpdate`/`Close`；
 //! - 内网目标转发：收到 `Open` 后连接本地 `target`，双向 `Data` 中继；
 //! - 三层流控（流/连接窗口 + `WindowUpdate` 回填）与本地准入（`buffer_bytes`）。
 //!
@@ -13,8 +13,15 @@
 //! （与 Tokio 同策略：活跃流或待发送字节达阈值扩容、低负载且空闲超时后发
 //! `GoAway{scale_down}` 缩容）以及 TCP 多公钥回退均已接入。
 //!
-//! 暂未接入（留待 P5/P6 后续，Tokio 后端 [runtime.rs](runtime.rs) 均已实现）：
-//! UDP 转发、QUIC/KCP 传输。未实现的配置项在启动前 fail-closed（见 [config.rs](config.rs)）。
+//! QUIC 传输：控制连接与所有数据连接共用一个 `QuicConnector`（同一 Endpoint/
+//! `ClientConfig`，TLS session resumption 缓存跨连接复用，ADR-0016）；每条数据
+//! 连接各建立一条独立的 QUIC 连接（一次 TLS 握手）。QUIC 只用第一把服务端公钥
+//! 做握手身份，其余公钥仅作为证书 SPKI pin，不做 TCP 那样的多公钥回退。
+//!
+//! 暂未接入（留待 P5/P6 后续，Tokio 后端 [runtime.rs](runtime.rs) 已实现）：
+//! UDP 转发与 KCP 传输。KCP 传输在启动前 fail-closed（见 [config.rs](config.rs)）；
+//! UDP 目标在运行时收到 `Open` 后回 `OpenAck{BadProto}` + `Close{RST}`，服务端对
+//! `proto = "udp"` 的隧道跳过并提示（与 TCP 后端既有行为一致）。
 //! 本文件与 Tokio 实现保持同构，便于逐项对齐。
 //!
 //! 与 Tokio 版的实现差异（Compio 约束所致，详见服务端 compio_runtime 的说明）：
@@ -40,7 +47,7 @@ use srcp_core::flow::{
     Admission, AdmissionLease, Close, MAX_CONNECTION_WINDOW, MAX_STREAM_WINDOW,
     decode_window_update, encode_window_update,
 };
-use srcp_core::frame::{Frame, FrameType};
+use srcp_core::frame::{Frame, FrameType, Transport};
 use srcp_core::handshake::{
     ClientConfig, ClientEstablished, ClientHandshake, MAX_HANDSHAKE_PAYLOAD,
 };
@@ -51,7 +58,10 @@ use srcp_core::session::{
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
 use srcp_proxy::Protocol as ProxyKind;
-use srcp_transport::{FramedRead, FramedStream, FramedWrite, Notify, connect, spawn_connection};
+use srcp_transport::{
+    FramedRead, FramedStream, FramedWrite, Notify, QuicClientOptions, QuicConnector, Stream,
+    connect, spawn_connection,
+};
 
 use crate::config::{Config, DataConnections};
 
@@ -67,19 +77,41 @@ const DATA_CONNECTION_STABLE: Duration = Duration::from_secs(10);
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 const READ_CHUNK: usize = 16 * 1024;
 
+/// 控制连接和数据连接共用的拨号器。
+enum Dialer {
+    Tcp,
+    Quic(Arc<QuicConnector>),
+}
+
 /// 启动 Compio 客户端运行时（单线程 thread-per-core）。
 pub fn run(config: Config) -> Result<()> {
-    config.validate_compio_tcp()?;
+    config.validate_compio()?;
     let runtime = Runtime::new().context("创建 Compio 运行时失败")?;
     runtime.block_on(serve(config))
 }
 
+// Compio 是单线程 thread-per-core 运行时：`QuicConnector` 等类型 !Send/!Sync 是
+// 后端约束，`Arc` 只在同一线程内的控制连接与各数据连接任务之间做引用计数共享，
+// 不跨线程；因此对 clippy 的 `arc_with_non_send_sync` 风格检查显式豁免。
+#[allow(clippy::arc_with_non_send_sync)]
 async fn serve(config: Config) -> Result<()> {
     let config = Arc::new(config);
+    // 控制与数据连接共用一个 QUIC 连接器（同一 Endpoint/ClientConfig），TLS
+    // session resumption 缓存才能跨连接复用（ADR-0016）；每条数据连接仍各自
+    // 建立一条 QUIC 连接。KCP 已由 run() 的能力门禁拒绝，这里保持 fail-closed。
+    let dialer = match config.transport {
+        Transport::Tcp => Arc::new(Dialer::Tcp),
+        Transport::Quic => Arc::new(Dialer::Quic(Arc::new(
+            QuicConnector::new(config.server, quic_options(&config))
+                .await
+                .context("创建 QUIC 客户端连接器失败")?,
+        ))),
+        Transport::Kcp => bail!("Compio 后端不支持 KCP 传输；KCP 请改用 Tokio 后端"),
+    };
     let mut backoff = ReconnectBackoff::new();
     loop {
         let registered_at = Arc::new(Mutex::new(None::<Instant>));
-        let outcome = run_session(config.clone(), registered_at.clone()).await;
+        let outcome = run_session(config.clone(), registered_at.clone(), dialer.clone()).await;
         match outcome {
             Ok(()) => return Ok(()),
             Err(error) => {
@@ -104,8 +136,10 @@ async fn serve(config: Config) -> Result<()> {
 async fn run_session(
     config: Arc<Config>,
     registered_at: Arc<Mutex<Option<Instant>>>,
+    dialer: Arc<Dialer>,
 ) -> Result<()> {
-    let (established, cipher, control_read, control_write) = connect_handshake(&config).await?;
+    let (established, cipher, control_read, control_write) =
+        connect_handshake(&config, &dialer).await?;
     let max_frame = established.max_frame;
     let buffer_bytes = established.buffer_bytes;
     println!(
@@ -151,6 +185,7 @@ async fn run_session(
         control,
         registered_at,
         buffer_bytes,
+        dialer,
     )
     .await
 }
@@ -165,6 +200,7 @@ async fn serve_inner(
     control: Arc<Connection>,
     registered_at: Arc<Mutex<Option<Instant>>>,
     buffer_bytes: u32,
+    dialer: Arc<Dialer>,
 ) -> Result<()> {
     let entries: Vec<RegisterEntry> = config
         .tunnels
@@ -218,6 +254,7 @@ async fn serve_inner(
             pool_state.clone(),
             shutdown.clone(),
             stopped.clone(),
+            dialer.clone(),
         );
     }
 
@@ -256,6 +293,7 @@ async fn serve_inner(
                         pool_state.clone(),
                         shutdown.clone(),
                         stopped.clone(),
+                        dialer.clone(),
                     );
                 }
                 if !auto {
@@ -278,6 +316,7 @@ async fn serve_inner(
                             pool_state.clone(),
                             shutdown.clone(),
                             stopped.clone(),
+                            dialer.clone(),
                         );
                         println!(
                             "连接池扩容到 {desired} 条（活跃流 {active}，待发送 {queued} 字节）"
@@ -331,17 +370,59 @@ async fn serve_inner(
     result
 }
 
+fn quic_options(config: &Config) -> QuicClientOptions {
+    let pins = config
+        .public_keys
+        .iter()
+        .map(|key| {
+            let digest = ring::digest::digest(&ring::digest::SHA256, key.spki());
+            let mut pin = [0u8; 32];
+            pin.copy_from_slice(digest.as_ref());
+            pin
+        })
+        .collect();
+    QuicClientOptions {
+        server_name: config.server_name.clone(),
+        pins,
+        insecure: config.insecure,
+        stream_window: config.stream_window,
+        connection_window: config.connection_window,
+    }
+}
+
 async fn connect_handshake(
     config: &Config,
+    dialer: &Dialer,
 ) -> Result<(ClientEstablished, SessionCodec, FramedRead, FramedWrite)> {
+    let timeout_duration = Duration::from_secs(10);
     // TCP 多公钥轮换：按配置顺序尝试，当前公钥不被服务端接受（未切换或已切走）
-    // 时回退到下一把；与 Tokio 客户端一致。
+    // 时回退到下一把；QUIC 只用第一把（其余公钥仅作证书 SPKI pin），与 Tokio
+    // 客户端一致。
+    let keys: &[srcp_core::crypto::PublicKey] = if config.transport == Transport::Tcp {
+        &config.public_keys
+    } else {
+        std::slice::from_ref(&config.public_key)
+    };
     let mut last_error: Option<anyhow::Error> = None;
-    for (index, key) in config.public_keys.iter().enumerate() {
-        let stream = time::timeout(Duration::from_secs(10), connect(config.server))
-            .await
-            .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
-            .with_context(|| format!("连接服务端 {} 失败", config.server))?;
+    for (index, key) in keys.iter().enumerate() {
+        let stream = match config.transport {
+            Transport::Tcp => time::timeout(timeout_duration, connect(config.server))
+                .await
+                .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
+                .with_context(|| format!("连接服务端 {} 失败", config.server))?,
+            Transport::Quic => {
+                let Dialer::Quic(connector) = dialer else {
+                    bail!("QUIC 连接器未初始化");
+                };
+                let stream = time::timeout(timeout_duration, connector.connect(config.server))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("QUIC 连接服务端 {} 超时", config.server))?
+                    .with_context(|| format!("QUIC 连接服务端 {} 失败", config.server))?;
+                Stream::quic(stream)
+            }
+            Transport::Kcp => bail!("Compio 后端不支持 KCP 传输；KCP 请改用 Tokio 后端"),
+        };
+        let quic_info = stream.quic_info().cloned();
         let mut framed = FramedStream::new(stream);
         match client_handshake(&mut framed, config, *key).await {
             Ok((established, codec)) => {
@@ -352,13 +433,21 @@ async fn connect_handshake(
                         key.key_id_hex()
                     );
                 }
+                if let Some(info) = quic_info {
+                    println!(
+                        "QUIC 已连接 {}，conn_id={}，key_id={}，SNI={}，ALPN={}",
+                        config.server,
+                        info.conn_id,
+                        key.key_id_hex(),
+                        config.server_name,
+                        info.alpn.as_deref().unwrap_or("<none>")
+                    );
+                }
                 let (read, write) = framed.into_split();
                 return Ok((established, codec, read, write));
             }
             Err(error) => {
-                if index + 1 < config.public_keys.len()
-                    && handshake_error_allows_key_fallback(&error)
-                {
+                if index + 1 < keys.len() && handshake_error_allows_key_fallback(&error) {
                     eprintln!(
                         "使用服务端公钥 {} 握手失败：{error}；尝试下一把公钥（轮换回退）",
                         key.key_id_hex()
@@ -830,6 +919,7 @@ async fn reap_finished_data_tasks(pool: &mut Vec<compio::runtime::JoinHandle<()>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_data_task(
     pool: &mut Vec<compio::runtime::JoinHandle<()>>,
     config: Arc<Config>,
@@ -838,6 +928,7 @@ fn spawn_data_task(
     pool_state: Arc<PoolState>,
     shutdown: Arc<Notify>,
     stopped: Arc<AtomicBool>,
+    dialer: Arc<Dialer>,
 ) {
     let handle = spawn_connection(async move {
         // 每个池槽独立维护退避，避免一条坏连接拖慢其余连接。
@@ -857,6 +948,7 @@ fn spawn_data_task(
                 shutdown.clone(),
                 pool_state.stats.clone(),
                 pool_state.clone(),
+                dialer.clone(),
             )
             .await
             {
@@ -886,8 +978,9 @@ async fn run_data_connection(
     shutdown: Arc<Notify>,
     stats: Arc<PoolStats>,
     pool_state: Arc<PoolState>,
+    dialer: Arc<Dialer>,
 ) -> Result<DataExit> {
-    let (established, cipher, read, write) = connect_handshake(&config).await?;
+    let (established, cipher, read, write) = connect_handshake(&config, &dialer).await?;
     let (seal, open) = cipher.split();
     let max_frame = open.max_frame();
     let (tx, rx) = mpsc::unbounded::<WriterMessage>();

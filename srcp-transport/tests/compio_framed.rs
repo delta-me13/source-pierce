@@ -22,8 +22,9 @@ fn framed_roundtrip_with_split() {
         let addr = listener.local_addr().unwrap();
 
         let server = compio::runtime::spawn(async move {
-            let (stream, _peer) = listener.accept().await.unwrap();
-            let mut framed = FramedStream::new(stream);
+            let (stream, peer) = listener.accept().await.unwrap();
+            let local = stream.local_addr().unwrap();
+            let mut framed = FramedStream::new(Stream::tcp(stream, peer, local));
             let hello = framed.read_frame(MAX_PAYLOAD).await.unwrap();
             assert_eq!(hello.payload(), b"hello");
             assert_eq!(hello.stream_id(), 7);
@@ -67,8 +68,9 @@ fn framed_streams_many_small_and_large_frames_in_order() {
         const SMALL: usize = 512;
         const BIG: usize = 48 * 1024;
         let server = compio::runtime::spawn(async move {
-            let (stream, _peer) = listener.accept().await.unwrap();
-            let mut framed = FramedStream::new(stream);
+            let (stream, peer) = listener.accept().await.unwrap();
+            let local = stream.local_addr().unwrap();
+            let mut framed = FramedStream::new(Stream::tcp(stream, peer, local));
             for index in 0..SMALL {
                 let frame = framed.read_frame(MAX_PAYLOAD).await.unwrap();
                 assert_eq!(frame.stream_id(), 1 + index as u32);
@@ -148,8 +150,9 @@ fn multiple_frames_in_one_write_are_split_on_read() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = compio::runtime::spawn(async move {
-            let (stream, _peer) = listener.accept().await.unwrap();
-            let mut framed = FramedStream::new(stream);
+            let (stream, peer) = listener.accept().await.unwrap();
+            let local = stream.local_addr().unwrap();
+            let mut framed = FramedStream::new(Stream::tcp(stream, peer, local));
             for index in 0..4u32 {
                 let frame = framed.read_frame(MAX_PAYLOAD).await.unwrap();
                 assert_eq!(frame.stream_id(), index + 1);

@@ -1,6 +1,8 @@
 //! 服务端 TOML 配置加载与校验。
 //!
 //! P4 启用 TCP、KCP 与 QUIC；三种传输可以同时监听不同地址。
+//! Compio 后端已接入 TCP/QUIC 控制监听，KCP 尚未接入并由启动前的
+//! `validate_compio` 门禁 fail-closed 拒绝。
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -718,15 +720,27 @@ impl Config {
         })
     }
 
-    /// Compio + TCP 后端的能力门禁。
+    /// Compio 后端的能力门禁（TCP/QUIC）。
     ///
-    /// 入口 PROXY protocol（v1/v2、独立 `proxy_protocol_port`、`trusted_proxies`）
-    /// 已实现，配置加载阶段完成的校验（`proxy_protocol_port` 不能为 0 /
-    /// 端口冲突 / 启用 PP 时必须非空 `trusted_proxies`）同样适用于 Compio。
-    /// 目前没有仅属于 Compio 的额外 TCP 入口限制；保留该函数作为 Compio
-    /// 启动前的门禁入口，后续未实现能力应在此 fail-closed。
+    /// - 控制监听：允许 TCP 与 QUIC；若任何 identity 配置了 `listen_kcp`，
+    ///   fail-closed 并提示改用 Tokio 后端（Compio 尚未接入 KCP）。
+    /// - 入口 PROXY protocol（v1/v2、独立 `proxy_protocol_port`、`trusted_proxies`）
+    ///   已实现，配置加载阶段完成的校验（`proxy_protocol_port` 不能为 0 /
+    ///   端口冲突 / 启用 PP 时必须非空 `trusted_proxies`）同样适用于 Compio，
+    ///   不再额外拒绝。
+    /// - UDP 隧道尚未接入：不在此拒绝，由运行时显式跳过并提示，不阻塞
+    ///   TCP/QUIC 控制监听启动（保持既有语义）。
+    /// - 后续未实现能力应继续在此 fail-closed。
     #[cfg(feature = "compio-backend")]
-    pub fn validate_compio_tcp(&self) -> Result<()> {
+    pub fn validate_compio(&self) -> Result<()> {
+        for identity in &self.identities {
+            if let Some(address) = identity.listen_kcp {
+                bail!(
+                    "Compio 后端不支持 KCP，请使用 Tokio 后端（identity {} 配置了 listen_kcp={address}）",
+                    identity.id
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -901,24 +915,83 @@ mod tests {
     #[cfg(feature = "compio-backend")]
     #[test]
     fn compio_accepts_tcp_ingress_proxy_protocol_configs() {
-        // 纯 TCP 直连配置应通过门禁。
+        // 纯 TCP 直连配置应通过 Compio 门禁。
         let mut config = compio_config_fixture();
         config.tunnels = vec![compio_tcp_tunnel("echo")];
-        config.validate_compio_tcp().expect("纯 TCP 应放行");
+        config.validate_compio().expect("纯 TCP 应放行");
 
         // 入口 PP v1/v2 与独立 proxy_protocol_port 已在 Compio 实现。
         for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
             config.tunnels[0].proxy_protocol = version;
-            config.validate_compio_tcp().expect("入口 PP 应放行");
+            config.validate_compio().expect("入口 PP 应放行");
         }
         config.tunnels[0].proxy_protocol_port = Some(18081);
-        config.validate_compio_tcp().expect("独立 PP 端口应放行");
+        config.validate_compio().expect("独立 PP 端口应放行");
 
         // trusted_proxies 本身不再被拒绝；启用 PP 时必须非空由配置加载校验。
         config.trusted_proxies = TrustedProxies::parse(&["10.0.0.0/8".to_owned()]).expect("CIDR");
-        config
-            .validate_compio_tcp()
-            .expect("trusted_proxies 应放行");
+        config.validate_compio().expect("trusted_proxies 应放行");
+    }
+
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_accepts_quic_control_listeners() {
+        // 仅 QUIC 控制监听应放行（Compio 已接入 QUIC 控制面）。
+        let mut config = compio_config_fixture();
+        {
+            let identity = Arc::get_mut(&mut config.identities[0]).expect("独占 identity");
+            identity.listen_tcp = None;
+            identity.listen_quic = Some("127.0.0.1:7443".parse().expect("地址"));
+        }
+        config.validate_compio().expect("纯 QUIC 控制监听应放行");
+
+        // TCP 与 QUIC 同时监听（不同地址、共用同一 identity）同样应放行。
+        {
+            let identity = Arc::get_mut(&mut config.identities[0]).expect("独占 identity");
+            identity.listen_tcp = Some("127.0.0.1:7000".parse().expect("地址"));
+        }
+        config.validate_compio().expect("TCP + QUIC 混合监听应放行");
+    }
+
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_rejects_kcp_control_listener() {
+        // KCP 尚未接入 Compio：任何 identity 配置 listen_kcp 都必须 fail-closed，
+        // 并提示改用 Tokio 后端；即使同时配置了可用的 TCP/QUIC 监听也不能放过。
+        let mut config = compio_config_fixture();
+        {
+            let identity = Arc::get_mut(&mut config.identities[0]).expect("独占 identity");
+            identity.listen_kcp = Some("127.0.0.1:7001".parse().expect("地址"));
+        }
+        let error = config
+            .validate_compio()
+            .expect_err("listen_kcp 必须被 Compio 门禁拒绝");
+        assert!(
+            error
+                .to_string()
+                .contains("Compio 后端不支持 KCP，请使用 Tokio 后端"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("k1"),
+            "错误应指出 identity：{error}"
+        );
+
+        {
+            let identity = Arc::get_mut(&mut config.identities[0]).expect("独占 identity");
+            identity.listen_quic = Some("127.0.0.1:7443".parse().expect("地址"));
+        }
+        assert!(
+            config.validate_compio().is_err(),
+            "KCP 与 QUIC/TCP 并存时仍必须拒绝 KCP 配置"
+        );
+
+        // 移除 listen_kcp 后恢复放行。
+        {
+            let identity = Arc::get_mut(&mut config.identities[0]).expect("独占 identity");
+            identity.listen_kcp = None;
+        }
+        config.validate_compio().expect("移除 KCP 后应放行");
     }
 
     #[cfg(feature = "compio-backend")]
@@ -967,14 +1040,22 @@ proxy_protocol_port = 28082
 
     #[cfg(feature = "compio-backend")]
     #[test]
-    fn compio_udp_tunnel_is_not_part_of_tcp_gate() {
-        // UDP 隧道由 Compio 运行时显式跳过并打印提示；TCP 门禁只检查入口 PP。
+    fn compio_udp_tunnel_does_not_block_gate() {
+        // UDP 隧道由 Compio 运行时显式跳过并打印提示；门禁不因此拒绝启动。
         let mut config = compio_config_fixture();
         let mut udp = compio_tcp_tunnel("dns");
         udp.proto = Proto::Udp;
         config.tunnels = vec![udp];
+        config.validate_compio().expect("UDP 由启动时跳过并告警");
+
+        // 仅 QUIC 控制面 + UDP 隧道：UDP 隧道仍不阻塞门禁。
+        {
+            let identity = Arc::get_mut(&mut config.identities[0]).expect("独占 identity");
+            identity.listen_tcp = None;
+            identity.listen_quic = Some("127.0.0.1:7443".parse().expect("地址"));
+        }
         config
-            .validate_compio_tcp()
-            .expect("UDP 由启动时跳过并告警");
+            .validate_compio()
+            .expect("QUIC 控制监听 + UDP 隧道由启动时跳过");
     }
 }

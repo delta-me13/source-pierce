@@ -15,24 +15,35 @@ default = ["tcp"]
 tcp = []
 # KCP 传输（P4 起接入，仅 Tokio）
 kcp = ["dep:kcp", "dep:ring"]
-# QUIC 传输（P3 起接入，仅 Tokio）
-quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
+# QUIC 传输（P3 起接入 Tokio；P5 起接入 Compio）
+# TLS 校验/证书解析等公共依赖；后端各自的 QUIC 库由 tokio-backend / compio-backend 引入，
+# 保证每个构建只编译一条 QUIC 栈（ADR-0016 第 9 条、ADR-0017）。
+quic = ["dep:rustls", "dep:x509-cert", "dep:ring"]
 
 # 后端互斥：同一构建只能启用一个
-tokio-backend = ["dep:tokio", "dep:srcp-core"]
-compio-backend = ["dep:compio", "dep:srcp-core"]
+tokio-backend = ["dep:tokio", "dep:srcp-core", "dep:quinn"]
+compio-backend = [
+    "dep:compio",
+    "dep:srcp-core",
+    "dep:compio-quic",
+    "dep:futures-channel",
+    "dep:futures-util",
+]
 
 [dependencies]
 srcp-core = { workspace = true, optional = true }
 
 tokio = { workspace = true, optional = true, features = ["net", "rt", "io-util", "sync", "time", "macros"] }
-compio = { workspace = true, optional = true, features = ["runtime", "net"] }
+compio = { workspace = true, optional = true, features = ["runtime", "net", "time", "io"] }
 
 quinn = { workspace = true, optional = true }
+compio-quic = { version = "=0.8.2", default-features = false, features = ["ring"], optional = true }
 rustls = { workspace = true, optional = true }
 x509-cert = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 kcp = { workspace = true, optional = true }
+futures-channel = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen.workspace = true

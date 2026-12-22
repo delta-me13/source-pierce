@@ -20,7 +20,7 @@ pub use kcp::{
 pub use net::{Listener, Stream, accept, connect};
 #[cfg(feature = "quic")]
 pub use quic::{
-    QuicClientOptions, QuicConnector, QuicIdentity, QuicListener, QuicServerOptions,
+    QuicClientOptions, QuicConnector, QuicIdentity, QuicInfo, QuicListener, QuicServerOptions,
     bind_quic_server, bind_quic_server_with, bind_quic_server_with_admission, connect_quic,
 };
 pub use tcp::spawn_connection;

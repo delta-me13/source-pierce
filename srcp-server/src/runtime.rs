@@ -871,6 +871,9 @@ async fn handle_connection(
             if mac_verified {
                 app.limiter.record_failure(peer.ip());
                 send_handshake_error(&mut framed, &error).await;
+                // 先优雅关闭写方向（QUIC 上 finish 并等待对端确认），再 drop；
+                // 否则立即释放流会以 CONNECTION_CLOSE 丢弃刚写的 HandshakeError 尾帧。
+                let _ = framed.shutdown().await;
             } else {
                 eprintln!("连接 {peer} 握手预认证失败（不记账、不回应）：{error}");
             }
