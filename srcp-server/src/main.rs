@@ -2,16 +2,20 @@
 
 //! `srcp-server` 入口。
 //!
-//! P3 启用 Tokio + TCP/QUIC；Compio 构建保留骨架，真正的 Compio 实现从 P5 开始。
+//! Tokio 后端启用 TCP/QUIC/KCP；Compio 后端（P5 第一步）实现 TCP。
 
 #[cfg(feature = "tokio-backend")]
 mod cert;
 mod config;
 mod keygen;
+mod limiter;
 mod trust;
 
 #[cfg(feature = "tokio-backend")]
 mod runtime;
+
+#[cfg(feature = "compio-backend")]
+mod compio_runtime;
 
 use std::path::PathBuf;
 
@@ -77,7 +81,7 @@ fn run_server(config: config::Config) -> Result<()> {
     runtime::run(config)
 }
 
-#[cfg(not(feature = "tokio-backend"))]
-fn run_server(_config: config::Config) -> Result<()> {
-    bail!("P3 只实现 Tokio 后端；Compio 后端从 P5 开始")
+#[cfg(feature = "compio-backend")]
+fn run_server(config: config::Config) -> Result<()> {
+    compio_runtime::run(config)
 }

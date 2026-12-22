@@ -27,7 +27,7 @@ pub struct KcpOptions {
     pub close_timeout: Duration,
     /// 测试专用：强制 `configure` 失败，验证会话任务启动失败时的容量清理
     /// （审计项 ③）。仅 test 构建存在，不进入公开 API。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "kcp"))]
     pub(crate) force_configure_error: bool,
 }
 
@@ -43,7 +43,7 @@ impl Default for KcpOptions {
             receive_window: 256,
             session_timeout: Duration::from_secs(180),
             close_timeout: Duration::from_secs(5),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "kcp"))]
             force_configure_error: false,
         }
     }

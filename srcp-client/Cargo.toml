@@ -16,7 +16,12 @@ tokio-backend = [
     "srcp-transport/kcp",
     "dep:tokio",
 ]
-compio-backend = ["srcp-transport/compio-backend"]
+compio-backend = [
+    "srcp-transport/compio-backend",
+    "dep:compio",
+    "dep:futures-channel",
+    "dep:futures-util",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -28,4 +33,7 @@ srcp-core.workspace = true
 srcp-transport = { workspace = true, features = ["tcp"] }
 
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+compio = { workspace = true, optional = true, features = ["runtime", "net", "time", "io"] }
+futures-channel = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 srcp-proxy = { version = "0.1.0", path = "../srcp-proxy" }

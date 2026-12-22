@@ -717,6 +717,39 @@ impl Config {
             tunnel.client_id == client_id && tunnel.user == user && tunnel.name == name
         })
     }
+
+    /// Compio + TCP 后端的能力门禁：配置了尚未实现的入口 PROXY protocol
+    /// 时必须 fail-closed，避免运维误以为连接已经过可信代理校验。
+    #[cfg(feature = "compio-backend")]
+    pub fn validate_compio_tcp(&self) -> Result<()> {
+        if !self.trusted_proxies.is_empty() {
+            bail!(
+                "Compio 后端尚未实现入口 PROXY protocol，不支持 server.trusted_proxies；请移除该配置或改用 Tokio 后端"
+            );
+        }
+        for tunnel in &self.tunnels {
+            if tunnel.proto == Proto::Tcp && tunnel.proxy_protocol != ProxyProtocol::Off {
+                bail!(
+                    "Compio 后端尚未实现入口 PROXY protocol：隧道 {}/{} 配置了 proxy_protocol={}，请改用 Tokio 后端或关闭入口 PP",
+                    tunnel.user,
+                    tunnel.name,
+                    if tunnel.proxy_protocol == ProxyProtocol::V1 {
+                        "v1"
+                    } else {
+                        "v2"
+                    }
+                );
+            }
+            if tunnel.proxy_protocol_port.is_some() {
+                bail!(
+                    "Compio 后端尚未实现入口 PROXY protocol：隧道 {}/{} 配置了 proxy_protocol_port，请改用 Tokio 后端或移除该端口",
+                    tunnel.user,
+                    tunnel.name
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate_udp_config(user: &str, name: &str, udp: &UdpConfig) -> Result<()> {
@@ -829,5 +862,104 @@ mod tests {
     fn short_token_is_rejected() {
         let secret = decode_secret("base64:AAAA").expect("解码");
         assert!(TokenSecret::new(secret).is_err());
+    }
+
+    /// 构造一份最小的（无隧道）服务端配置，用于验证 Compio 配置门禁。
+    #[cfg(feature = "compio-backend")]
+    fn compio_config_fixture() -> Config {
+        let rng = SystemRandom::new();
+        let (key, _) = IdentityKey::generate(&rng).expect("生成身份");
+        let public = *key.public();
+        let secret = TokenSecret::new(vec![0x5au8; 32]).expect("生成 token 秘密");
+        let identity = Arc::new(Identity {
+            id: "k1".to_owned(),
+            key,
+            public,
+            listen_tcp: Some("127.0.0.1:7000".parse().expect("地址")),
+            listen_kcp: None,
+            listen_quic: None,
+            cert: None,
+        });
+        let token = Arc::new(Token {
+            client_id: "office-a".to_owned(),
+            identity: "k1".to_owned(),
+            secret: secret.clone(),
+            users: vec!["alice".to_owned()],
+            enabled: true,
+            token_id: secret.token_id(),
+        });
+        Config {
+            public_listen: "127.0.0.1".parse().expect("回环地址"),
+            identities: vec![identity],
+            tokens: vec![token],
+            tunnels: Vec::new(),
+            max_data_connections_per_client: 4,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
+            max_client_buffer_bytes: DEFAULT_BUFFER_BYTES,
+            trusted_proxies: TrustedProxies::default(),
+            kcp: KcpOptions::default(),
+            kcp_cookie: true,
+            kcp_cookie_ttl: Duration::from_secs(30),
+        }
+    }
+
+    #[cfg(feature = "compio-backend")]
+    fn compio_tcp_tunnel(name: &str) -> Tunnel {
+        Tunnel {
+            client_id: "office-a".to_owned(),
+            user: "alice".to_owned(),
+            name: name.to_owned(),
+            proto: Proto::Tcp,
+            remote_port: 18080,
+            bind: "127.0.0.1".parse().expect("地址"),
+            proxy_protocol: ProxyProtocol::Off,
+            proxy_protocol_port: None,
+            udp: UdpConfig::default(),
+        }
+    }
+
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_rejects_ingress_proxy_protocol_configs() {
+        // 纯 TCP 直连配置应通过门禁。
+        let mut config = compio_config_fixture();
+        config.tunnels = vec![compio_tcp_tunnel("echo")];
+        config.validate_compio_tcp().expect("纯 TCP 应放行");
+
+        // 入口 PP v1/v2 均必须拒绝，不能悄悄按直连处理。
+        for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
+            config.tunnels[0].proxy_protocol = version;
+            let error = config
+                .validate_compio_tcp()
+                .expect_err("入口 PP 必须 fail-closed");
+            assert!(error.to_string().contains("入口 PROXY protocol"), "{error}");
+        }
+
+        // 仅配置 proxy_protocol_port 同样拒绝。
+        config.tunnels[0].proxy_protocol = ProxyProtocol::Off;
+        config.tunnels[0].proxy_protocol_port = Some(18081);
+        assert!(config.validate_compio_tcp().is_err());
+
+        // 即使没有入口 PP，trusted_proxies 也不能被静默忽略。
+        config.tunnels[0].proxy_protocol_port = None;
+        config.trusted_proxies = TrustedProxies::parse(&["10.0.0.0/8".to_owned()]).expect("CIDR");
+        let error = config
+            .validate_compio_tcp()
+            .expect_err("trusted_proxies 必须 fail-closed");
+        assert!(error.to_string().contains("trusted_proxies"), "{error}");
+    }
+
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_udp_tunnel_is_not_part_of_tcp_gate() {
+        // UDP 隧道由 Compio 运行时显式跳过并打印提示；TCP 门禁只检查入口 PP。
+        let mut config = compio_config_fixture();
+        let mut udp = compio_tcp_tunnel("dns");
+        udp.proto = Proto::Udp;
+        config.tunnels = vec![udp];
+        config
+            .validate_compio_tcp()
+            .expect("UDP 由启动时跳过并告警");
     }
 }

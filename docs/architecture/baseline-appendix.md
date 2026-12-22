@@ -25,14 +25,14 @@ tcp  = []
 kcp  = ["dep:kcp", "dep:ring"]
 quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
 tokio-backend  = ["dep:tokio", "dep:srcp-core"]
-compio-backend = ["dep:compio"]
+compio-backend = ["dep:compio", "dep:srcp-core"]
 
 # srcp-server/Cargo.toml（服务端：Tokio 全传输）
 [dependencies]
 srcp-transport = { path = "...", default-features = false,
                    features = ["tokio-backend", "tcp", "kcp", "quic"] }
 
-# srcp-client/Cargo.toml（客户端：Compio，追求低延迟）
+# srcp-client/Cargo.toml（客户端：基线设想为 Compio；现行默认 Tokio，Compio 另建）
 [dependencies]
 srcp-transport = { path = "...", default-features = false,
                    features = ["compio-backend", "tcp"] }
@@ -65,7 +65,7 @@ target = "tcp://127.0.0.1:3306"
 |---|---|---|---|
 | 附录 A | `srcp-transport` 含 `TunnelStream` 抽象 | 改为 sans-IO `Session` + 每后端 driver | ADR-0017 |
 | 附录 B | `tokio-backend` 依赖 `proxy-protocol-rs` | 移除；`srcp-proxy` 改用 `proxy-header`，且不绑定运行时 | ADR-0015 |
-| 附录 B | 两个 backend feature 可独立启用 | **互斥**；同一二进制只能选一个，运行时不切换 | ADR-0017 |
+| 附录 B | 两个 backend feature 可独立启用 | **互斥**；同一二进制只能选一个，运行时不切换；`compio-backend` 现已接入 Compio + TCP 第一步（仅 TCP，握手限速与优雅关闭已补齐，其余能力后续；未实现的 PP/`auto` 等配置启动时拒绝） | ADR-0017、ADR-0010 |
 | 附录 C `[server]` | 只有监听地址 | 增加 `[[server.identity]]`、`[[server.token]]` 与 `[[server.tunnel]]`（`client_id` / `user` / `name` / `proto` / `remote_port`） | ADR-0014、ADR-0019 |
 | 附录 C `proxy_protocol_in` | `off \| v1 \| v2` | 开启时必须配 `trusted_proxies`，默认用独立端口 `listen_tcp_proxy_protocol` | ADR-0015 |
 | 附录 C `[client]` | 只有 `psk` / `compress` / `proxy_protocol_out` | 改为 `server_public_key` + `token`（`token_id` 由 token 计算）；增加 `data_connections`（N 或 `auto`）与 `[client.pool]`；每条隧道增加 `user` | ADR-0014、ADR-0016、ADR-0019 |

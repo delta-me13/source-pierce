@@ -7,7 +7,7 @@
 | 项 | 内容 |
 |---|---|
 | **项目** | 透源 · SourcePierce（缩写 `srcp`） |
-| **文档状态** | 0001–0021 均已接受（0016 于 2026-11-26 定稿 P3 参数，2026-11-27 记录 P3 实现；0020 于 2026-11-28 定稿 P4 KCP；0021 于 2026-12-15 接受并实施 KCP 无状态 cookie） |
+| **文档状态** | 0001–0021 均已接受（0016 于 2026-11-26 定稿 P3 参数，2026-11-27 记录 P3 实现；0020 于 2026-11-28 定稿 P4 KCP；0021 于 2026-12-15 接受并实施 KCP 无状态 cookie；0010 于 2026-12-15 记录 P5 第一步 Compio + TCP） |
 | **范围** | 内网穿透小程序：多协议传输、PROXY protocol、真实 IP 透传、加密压缩、双运行时 |
 | **语言** | Rust（edition 2024，MSRV 1.100 起） |
 | **部署前提** | 公网服务端具有公网 IP；内网客户端处于 NAT 之后，主动外连 |
@@ -49,6 +49,8 @@
 | 2026-11-28 | P4 实现：`kcp 0.5.3` sans-IO + 自建 UDP mux、`listen_kcp`、单 socket 多 conv、预认证/容量、KCP/QUIC 端口冲突校验、KCP 池上限 16、KCP E2E | ADR-0020、0005、0010、0019、wire-v1、p0-usage |
 | 2026-12-14 | P4 审计修复批次：KCP 会话关闭唤醒读取者、客户端写任务自持环拆除、KCP 独立握手配额 + 失败记账后移 + 错误帧单发（止血版）、新会话首包喂入、O(1) 每 IP 容量计数、有界 data_tx/snd_queue、迟到 Data/Datagram 容忍（未知流丢弃不杀连接）、KCP 无 CRC 文案更正 | ADR-0020、0010、wire-v1 |
 | 2026-12-15 | 提出 ADR-0021（KCP 无状态 cookie 可达性预认证）与协议改动方案草案；同日评审通过转「已接受」并实施：mux 级 `cmd=90` cookie 包、HMAC-SHA256 密封（绑定地址/conv/时间/nonce）、TTL 30 s、密钥 5 min 轮换、`[server.kcp] cookie` 默认开启 | ADR-0021、protocol/kcp-cookie-proposal |
+| 2026-12-15 | P5 第一步落地：Compio + TCP 控制连接握手/注册/心跳、固定 `N` 数据连接池、`Attach` 与 TCP 隧道双向转发（复用 `srcp-core` 握手/帧/流控原语；范围仅 TCP，UDP/PP/限速/`auto`/QUIC/KCP/优雅关闭留待后续） | ADR-0010、0017、0005、p0-usage |
+| 2026-12-22 | P5 第一步补齐：握手/`Attach` 失败限速提取为运行时无关 `limiter` 并接入 Compio；未实现 PP、`auto`、多公钥等配置启动 fail-closed；Compio 服务端 Ctrl+C 优雅关闭与两端 `GoAway{scale_down}` 排空；客户端共享协商 `buffer_bytes` 准入与带抖动退避；UDP/PP/`auto`/QUIC/KCP 仍未实现 | ADR-0010、0017、0005、p0-usage |
 
 ## 索引
 
@@ -63,7 +65,7 @@
 | [0007](0007-real-ip.md) | 真实 IP 四步透传链路 | 已接受（补 `dst_addr`/`proto`；P1 修订 `dst_addr` 为 best-effort） | 0014、0015 |
 | [0008](0008-crypto-compression.md) | 加密与压缩在应用帧层统一处理 | 已接受（加密边界见 0011/0016） | 0011、0016 |
 | [0009](0009-framing.md) | 应用层帧协议与多路复用 | 已接受（线格式见 0012、流控见 0013） | 0012、0013 |
-| [0010](0010-roadmap.md) | 实施路线 P0–P6 | 已接受（2026-11-20 调整阶段内容） | 全部 |
+| [0010](0010-roadmap.md) | 实施路线 P0–P6 | 已接受（2026-11-20 调整阶段内容；2026-12-15 记录 P5 第一步 Compio + TCP，后续仍待完成） | 全部 |
 | [0011](0011-handshake-and-frame-crypto.md) | 会话握手、密钥派生与帧加密 | 已接受（token + 身份密钥 + X25519 FS、握手 4 KiB、rekey 32 GiB、HandshakeError） | 0008、0012、0016、0019 |
 | [0012](0012-wire-format.md) | 帧线格式、长度上限与版本策略 | 已接受（握手 4 KiB、压缩上限、flags 矩阵、HandshakeError） | 0009、0011、0014、0018、0019 |
 | [0013](0013-stream-lifecycle-flow-control.md) | 流生命周期、流控与背压 | 已接受（单 FIN、UDP 不占窗口、OpenAck 前 Data、统一错误码） | 0009、0012、0014、0018、0019 |

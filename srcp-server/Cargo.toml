@@ -20,7 +20,13 @@ tokio-backend = [
     "dep:rustls-pki-types",
     "dep:x509-cert",
 ]
-compio-backend = ["srcp-transport/compio-backend"]
+compio-backend = [
+    "srcp-transport/compio-backend",
+    "dep:compio",
+    "dep:futures-channel",
+    "dep:futures-util",
+    "dep:ctrlc",
+]
 
 [dependencies]
 anyhow.workspace = true
@@ -34,6 +40,10 @@ srcp-proxy.workspace = true
 srcp-transport = { workspace = true, features = ["tcp"] }
 
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+compio = { workspace = true, optional = true, features = ["runtime", "net", "time", "io"] }
+futures-channel = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+ctrlc = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }

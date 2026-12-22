@@ -39,6 +39,9 @@ time = "0.3"
 
 tokio = { version = "1", default-features = false }
 compio = { version = "0.19", default-features = false }
+futures-channel = "0.3"
+futures-util = "0.3"
+ctrlc = "3"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

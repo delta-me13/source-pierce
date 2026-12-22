@@ -30,10 +30,13 @@ use srcp_transport::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::{interval, timeout};
 
 use crate::config::{Config, Identity, Token, Tunnel};
+use crate::limiter::Limiter;
+#[cfg(test)]
+use crate::limiter::failure_prefix;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,23 +48,6 @@ const REPLAY_TTL: Duration = Duration::from_secs(10 * 60);
 const UDP_STATS_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 const MAX_FRAME: u32 = 64 * 1024;
-/// 全局同时进行握手的连接上限，防止半开连接耗尽资源。
-const MAX_PENDING_HANDSHAKES: usize = 1024;
-/// 单个 IP 同时进行握手的连接上限。
-const MAX_PENDING_PER_IP: u32 = 16;
-/// KCP 专用同时握手上限，与 TCP/QUIC 共享池独立：KCP 没有连接建立成本，
-/// 未认证会话洪泛不能耗尽共享配额（P0-1 止血版）。
-const KCP_MAX_PENDING_HANDSHAKES: usize = 256;
-/// 每个 IP 的失败令牌桶容量。
-const FAILURE_BURST: f64 = 10.0;
-/// 失败令牌恢复速率（每秒）。
-const FAILURE_REFILL_PER_SEC: f64 = 1.0 / 6.0;
-/// 失败耗尽后的临时封禁时长。
-const FAILURE_BLOCK: Duration = Duration::from_secs(30);
-/// 失败/封禁聚合的 CIDR 前缀长度（审计项 ⑤）：IPv4 取 /24、IPv6 取 /64。
-/// 同一前缀内的失败合并计数，防止攻击者在子网内轮换 IP 绕过按-IP 限流。
-const FAILURE_PREFIX_V4_BITS: u32 = 24;
-const FAILURE_PREFIX_V6_BITS: u32 = 64;
 /// 优雅关闭的有界排空窗口：停止接受新连接并通知客户端后，给在途工作与
 /// GoAway 帧一个有限时间，避免无限等待或立即硬切。
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
@@ -406,172 +392,6 @@ enum AttachOutcome {
     Ok,
     Closed,
     Full,
-}
-
-/// 握手/Attach 失败限速与半开连接上限。
-struct Limiter {
-    pending_total: Arc<Semaphore>,
-    /// KCP 专用握手槽池；与共享池独立计数与限额。
-    kcp_pending_total: Arc<Semaphore>,
-    pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
-    /// KCP 专用的每 IP 握手计数。
-    kcp_pending_by_ip: Mutex<HashMap<IpAddr, u32>>,
-    failures: Mutex<HashMap<IpAddr, FailureState>>,
-}
-
-struct FailureState {
-    tokens: f64,
-    last: Instant,
-    blocked_until: Option<Instant>,
-}
-
-/// 把 IP 归约到失败聚合前缀的网络地址：IPv4 取 /24、IPv6 取 /64。
-fn failure_prefix(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => {
-            let mask = u32::MAX << (32 - FAILURE_PREFIX_V4_BITS);
-            IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
-        }
-        IpAddr::V6(v6) => {
-            let mask = u128::MAX << (128 - FAILURE_PREFIX_V6_BITS);
-            IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask))
-        }
-    }
-}
-
-struct HandshakePermit {
-    limiter: Arc<Limiter>,
-    ip: IpAddr,
-    /// 是否占用 KCP 专用池；释放时按对应计数归还。
-    kcp: bool,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl Drop for HandshakePermit {
-    fn drop(&mut self) {
-        let map = if self.kcp {
-            &self.limiter.kcp_pending_by_ip
-        } else {
-            &self.limiter.pending_by_ip
-        };
-        let mut pending = map.lock().expect("pending_by_ip 锁");
-        if let Some(count) = pending.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                pending.remove(&self.ip);
-            }
-        }
-    }
-}
-
-impl Limiter {
-    fn new() -> Self {
-        Self {
-            pending_total: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
-            kcp_pending_total: Arc::new(Semaphore::new(KCP_MAX_PENDING_HANDSHAKES)),
-            pending_by_ip: Mutex::new(HashMap::new()),
-            kcp_pending_by_ip: Mutex::new(HashMap::new()),
-            failures: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// 尝试占用一个握手槽；返回 `None` 表示限速或半开连接已满。
-    ///
-    /// KCP 握手占用独立槽池与独立每 IP 计数（P0-1 止血版）：
-    /// KCP 洪泛不能耗尽 TCP/QUIC 的共享配额，反之亦然。
-    fn begin_handshake(self: &Arc<Self>, ip: IpAddr, kcp: bool) -> Option<HandshakePermit> {
-        if self.is_blocked(ip) {
-            return None;
-        }
-        let total = if kcp {
-            &self.kcp_pending_total
-        } else {
-            &self.pending_total
-        };
-        let by_ip = if kcp {
-            &self.kcp_pending_by_ip
-        } else {
-            &self.pending_by_ip
-        };
-        {
-            let mut pending = by_ip.lock().expect("pending_by_ip 锁");
-            let count = pending.entry(ip).or_insert(0);
-            if *count >= MAX_PENDING_PER_IP {
-                return None;
-            }
-            *count += 1;
-        }
-        match total.clone().try_acquire_owned() {
-            Ok(permit) => Some(HandshakePermit {
-                limiter: self.clone(),
-                ip,
-                kcp,
-                _permit: permit,
-            }),
-            Err(_) => {
-                let mut pending = by_ip.lock().expect("pending_by_ip 锁");
-                if let Some(count) = pending.get_mut(&ip) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        pending.remove(&ip);
-                    }
-                }
-                None
-            }
-        }
-    }
-
-    fn is_blocked(&self, ip: IpAddr) -> bool {
-        let now = Instant::now();
-        let prefix = failure_prefix(ip);
-        let mut failures = self.failures.lock().expect("failures 锁");
-        let Some(state) = failures.get_mut(&prefix) else {
-            return false;
-        };
-        if let Some(until) = state.blocked_until {
-            if until > now {
-                return true;
-            }
-            state.blocked_until = None;
-            state.tokens = FAILURE_BURST;
-            state.last = now;
-        }
-        false
-    }
-
-    /// 记录一次失败；失败按 CIDR 前缀聚合计数（审计项 ⑤），连续失败耗尽令牌
-    /// 后临时封禁该网段，防止子网内轮换 IP 绕过按-IP 限流。
-    fn record_failure(&self, ip: IpAddr) {
-        let now = Instant::now();
-        let prefix = failure_prefix(ip);
-        let mut failures = self.failures.lock().expect("failures 锁");
-        if failures.len() > 4096 {
-            failures.retain(|_, state| {
-                state.blocked_until.is_some_and(|until| until > now)
-                    || now.saturating_duration_since(state.last) < Duration::from_secs(600)
-            });
-        }
-        let state = failures.entry(prefix).or_insert_with(|| FailureState {
-            tokens: FAILURE_BURST,
-            last: now,
-            blocked_until: None,
-        });
-        let elapsed = now.saturating_duration_since(state.last).as_secs_f64();
-        state.last = now;
-        state.tokens = (state.tokens + elapsed * FAILURE_REFILL_PER_SEC).min(FAILURE_BURST);
-        if state.blocked_until.is_some_and(|until| until > now) {
-            return;
-        }
-        state.tokens -= 1.0;
-        if state.tokens <= 0.0 {
-            state.tokens = 0.0;
-            state.blocked_until = Some(now + FAILURE_BLOCK);
-            eprintln!(
-                "网段 {prefix} 握手/Attach 失败次数过多，封禁 {} s",
-                FAILURE_BLOCK.as_secs()
-            );
-        }
-    }
 }
 
 struct Session {
@@ -3096,104 +2916,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_block_and_expire() {
-        let limiter = Arc::new(Limiter::new());
-        let ip: IpAddr = "198.51.100.7".parse().expect("IP");
-        for _ in 0..=(FAILURE_BURST as usize) {
-            limiter.record_failure(ip);
-        }
-        assert!(limiter.is_blocked(ip));
-        assert!(limiter.begin_handshake(ip, false).is_none());
-
-        // 审计项 ⑤：失败按 /24 前缀聚合，同子网的其它 IP 一并封禁。
-        let same_subnet: IpAddr = "198.51.100.200".parse().expect("IP");
-        assert!(
-            limiter.is_blocked(same_subnet),
-            "同子网应被封禁（前缀聚合）"
-        );
-
-        // 不同子网不受影响。
-        let other: IpAddr = "198.51.101.7".parse().expect("IP");
-        assert!(limiter.begin_handshake(other, false).is_some());
-        assert!(!limiter.is_blocked(other), "不同子网不应被封禁");
-    }
-
-    /// 审计项 ⑤：失败/封禁按 CIDR 前缀聚合，防止同子网轮换 IP 绕过按-IP 限流。
-    #[test]
-    fn failures_are_aggregated_by_cidr_prefix() {
-        let limiter = Arc::new(Limiter::new());
-        // 同一 /24 内轮换 12 个 IP，每个只失败 3 次（低于按-IP 阈值 10）：
-        // 按-IP 限流不会封禁任何一个，但聚合到前缀后共 36 次失败应封禁网段。
-        for host in 1..=12 {
-            let ip: IpAddr = format!("203.0.113.{host}").parse().expect("IP");
-            for _ in 0..3 {
-                limiter.record_failure(ip);
-            }
-        }
-        let probe: IpAddr = "203.0.113.50".parse().expect("IP");
-        assert!(limiter.is_blocked(probe), "同子网聚合失败后应封禁该网段");
-
-        let other: IpAddr = "198.51.100.1".parse().expect("IP");
-        assert!(!limiter.is_blocked(other), "不同子网不应被封禁");
-    }
-
-    #[test]
-    fn pending_handshakes_are_capped_per_ip() {
-        let limiter = Arc::new(Limiter::new());
-        let ip: IpAddr = "198.51.100.9".parse().expect("IP");
-        let mut permits = Vec::new();
-        for _ in 0..MAX_PENDING_PER_IP {
-            permits.push(limiter.begin_handshake(ip, false).expect("槽位"));
-        }
-        assert!(limiter.begin_handshake(ip, false).is_none());
-        drop(permits);
-        assert!(limiter.begin_handshake(ip, false).is_some());
-    }
-
-    /// P0-1 止血版：KCP 占用独立握手池，洪泛不能耗尽 TCP/QUIC 共享配额。
-    #[test]
-    fn kcp_handshakes_use_independent_pool() {
-        let limiter = Arc::new(Limiter::new());
-        let mut permits = Vec::new();
-        // 16 个 IP × 每 IP 16 个，正好填满 KCP 专用池。
-        for host in 0..16 {
-            let ip: IpAddr = format!("203.0.113.{host}").parse().expect("IP");
-            for _ in 0..MAX_PENDING_PER_IP {
-                permits.push(limiter.begin_handshake(ip, true).expect("KCP 槽位"));
-            }
-        }
-        let fresh: IpAddr = "198.51.100.1".parse().expect("IP");
-        assert!(
-            limiter.begin_handshake(fresh, true).is_none(),
-            "KCP 专用池满后应拒绝"
-        );
-        assert!(
-            limiter.begin_handshake(fresh, false).is_some(),
-            "共享池不应被 KCP 洪泛影响"
-        );
-        drop(permits);
-        assert!(limiter.begin_handshake(fresh, true).is_some());
-    }
-
-    /// P0-1 止血版：KCP 与共享池的每 IP 计数相互独立。
-    #[test]
-    fn kcp_and_shared_per_ip_quotas_are_separate() {
-        let limiter = Arc::new(Limiter::new());
-        let ip: IpAddr = "203.0.113.20".parse().expect("IP");
-        let mut kcp_permits = Vec::new();
-        for _ in 0..MAX_PENDING_PER_IP {
-            kcp_permits.push(limiter.begin_handshake(ip, true).expect("KCP 每 IP 槽位"));
-        }
-        assert!(limiter.begin_handshake(ip, true).is_none());
-        assert!(
-            limiter.begin_handshake(ip, false).is_some(),
-            "同 IP 的共享池配额不应被 KCP 占用"
-        );
-        drop(kcp_permits);
-        assert!(limiter.begin_handshake(ip, true).is_some());
-    }
-
-    #[test]
     fn datagram_reassembly_budget_drops_and_releases() {
         let connection = connection_with_budget(1, 8);
         let (tx, _rx) = mpsc::channel(1);
@@ -3524,7 +3246,11 @@ mod tests {
         assert!(!failure.mac_verified, "未知身份是 MAC 之前的失败");
         assert_eq!(failure.error, Error::UnknownIdentity);
         assert!(
-            app.limiter.failures.lock().expect("failures 锁").is_empty(),
+            !app.limiter
+                .failures
+                .lock()
+                .expect("failures 锁")
+                .contains_key(&failure_prefix(peer.ip())),
             "预认证失败不应记账"
         );
     }
@@ -3617,8 +3343,13 @@ mod tests {
             server_result
         };
         assert!(pre_mac_result.is_err(), "握手失败应返回 Err");
+        let denied_peer: IpAddr = local.ip();
         assert!(
-            app.limiter.failures.lock().expect("failures 锁").is_empty(),
+            !app.limiter
+                .failures
+                .lock()
+                .expect("failures 锁")
+                .contains_key(&failure_prefix(denied_peer)),
             "预认证失败不应记账"
         );
 

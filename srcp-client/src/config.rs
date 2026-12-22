@@ -529,6 +529,44 @@ impl Config {
             .iter()
             .find(|tunnel| tunnel.user == user && tunnel.name == name)
     }
+
+    /// Compio + TCP 后端的能力门禁：连接池扩缩、出口 PROXY protocol、
+    /// 多公钥轮换等配置尚未在 Compio 客户端实现，启动前显式拒绝，
+    /// 避免静默降级（例如目标服务期待 PP 头而实际收不到）。
+    #[cfg(feature = "compio-backend")]
+    pub fn validate_compio_tcp(&self) -> Result<()> {
+        if self.transport != Transport::Tcp {
+            bail!(
+                "Compio 后端只支持 TCP 传输（transport = {:?}）；QUIC/KCP 请改用 Tokio 后端",
+                self.transport
+            );
+        }
+        if self.public_keys.len() > 1 {
+            bail!(
+                "Compio 客户端尚未支持 server_public_key 多公钥轮换；请只配置当前公钥或改用 Tokio 后端"
+            );
+        }
+        if self.data_connections == DataConnections::Auto {
+            bail!(
+                "Compio 客户端尚未实现 data_connections = \"auto\" 扩缩；请改用固定整数条数或 Tokio 后端"
+            );
+        }
+        for tunnel in &self.tunnels {
+            if tunnel.proxy_protocol != ProxyProtocol::Off {
+                bail!(
+                    "Compio 后端尚未实现出口 PROXY protocol：隧道 {}/{} 配置了 proxy_protocol={}，请改用 Tokio 后端或改为 off",
+                    tunnel.user,
+                    tunnel.name,
+                    if tunnel.proxy_protocol == ProxyProtocol::V1 {
+                        "v1"
+                    } else {
+                        "v2"
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn resolve(base: &Path, path: &Path) -> PathBuf {
@@ -636,5 +674,95 @@ mod tests {
             validate_udp_config("default", "dns", Proto::Udp, &oversize, ProxyProtocol::Off)
                 .is_err()
         );
+    }
+
+    /// 构造一份最小的 Compio 客户端配置（仅 TCP 隧道、固定数据连接数）。
+    #[cfg(feature = "compio-backend")]
+    fn compio_client_fixture() -> Config {
+        let rng = ring::rand::SystemRandom::new();
+        let (key, _) = srcp_core::crypto::IdentityKey::generate(&rng).expect("生成身份");
+        let public = *key.public();
+        let token = TokenSecret::new(vec![0x5au8; 32]).expect("生成 token 秘密");
+        let config = Config {
+            server: "127.0.0.1:7000".parse().expect("地址"),
+            transport: Transport::Tcp,
+            server_name: "127.0.0.1:7000".to_owned(),
+            insecure: false,
+            public_key: public,
+            public_keys: vec![public],
+            token,
+            tunnels: vec![Tunnel {
+                user: "alice".to_owned(),
+                name: "echo".to_owned(),
+                target: "127.0.0.1:18080".parse().expect("地址"),
+                proto: Proto::Tcp,
+                proxy_protocol: ProxyProtocol::Off,
+                udp: UdpConfig {
+                    idle_timeout: Duration::from_secs(60),
+                    max_datagram: 65507,
+                },
+            }],
+            data_connections: DataConnections::Fixed(2),
+            pool: PoolConfig {
+                min: 1,
+                max: 8,
+                scale_up_streams: 64,
+                scale_up_queue_bytes: 4 * 1024 * 1024,
+                scale_down_streams: 16,
+                scale_down_idle: Duration::from_secs(60),
+                scale_cooldown: Duration::from_secs(10),
+            },
+            max_frame: 16 * 1024,
+            stream_window: STREAM_WINDOW,
+            connection_window: CONNECTION_WINDOW,
+            max_buffer_bytes: DEFAULT_BUFFER_BYTES,
+            zstd: true,
+            kcp: KcpOptions::default(),
+        };
+        config.validate_compio_tcp().expect("纯 TCP 固定池应放行");
+        config
+    }
+
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn compio_rejects_unimplemented_transport_pool_and_proxy_options() {
+        let mut config = compio_client_fixture();
+
+        // 出口 PP 必须先拒绝，不能用 off 语义悄悄省略 header。
+        for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
+            config.tunnels[0].proxy_protocol = version;
+            let error = config
+                .validate_compio_tcp()
+                .expect_err("出口 PP 必须 fail-closed");
+            assert!(error.to_string().contains("出口 PROXY protocol"), "{error}");
+        }
+        config.tunnels[0].proxy_protocol = ProxyProtocol::Off;
+
+        // auto 池当前按 min 建固定条数，属于会悄悄改变行为的配置，必须拒绝。
+        config.data_connections = DataConnections::Auto;
+        let error = config
+            .validate_compio_tcp()
+            .expect_err("auto 池必须显式拒绝");
+        assert!(error.to_string().contains("auto"), "{error}");
+        config.data_connections = DataConnections::Fixed(2);
+
+        // 多公钥轮换尚未接入 Compio 客户端，不能只取第一把。
+        config.public_keys.push(config.public_key);
+        let error = config
+            .validate_compio_tcp()
+            .expect_err("多公钥必须显式拒绝");
+        assert!(error.to_string().contains("server_public_key"), "{error}");
+        config.public_keys.truncate(1);
+
+        // QUIC/KCP 传输未接入。
+        for transport in [Transport::Quic, Transport::Kcp] {
+            config.transport = transport;
+            let error = config.validate_compio_tcp().expect_err("非 TCP 必须拒绝");
+            assert!(error.to_string().contains("TCP"), "{error}");
+        }
+
+        // 恢复为合法配置，确认门禁不是恒拒绝。
+        config.transport = Transport::Tcp;
+        config.validate_compio_tcp().expect("合法配置应放行");
     }
 }

@@ -27,14 +27,17 @@ jobs:
 
   compio:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: target-compio
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy -p srcp-transport --no-default-features --features compio-backend,tcp --all-targets -- -D warnings
-      - run: cargo check -p srcp-server --no-default-features --features compio-backend
-      - run: cargo check -p srcp-client --no-default-features --features compio-backend
+      - run: cargo clippy -p srcp-transport -p srcp-server -p srcp-client --no-default-features --features compio-backend --all-targets -- -D warnings
+      - run: cargo test -p srcp-transport -p srcp-server -p srcp-client --no-default-features --features compio-backend
+      - run: cargo build -p srcp-server -p srcp-client --no-default-features --features compio-backend
+      - run: bash tests/e2e_compio.sh
 
   e2e:
     runs-on: ubuntu-latest

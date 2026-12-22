@@ -20,7 +20,7 @@ quic = ["dep:quinn", "dep:rustls", "dep:x509-cert", "dep:ring"]
 
 # 后端互斥：同一构建只能启用一个
 tokio-backend = ["dep:tokio", "dep:srcp-core"]
-compio-backend = ["dep:compio"]
+compio-backend = ["dep:compio", "dep:srcp-core"]
 
 [dependencies]
 srcp-core = { workspace = true, optional = true }

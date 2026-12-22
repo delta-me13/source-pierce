@@ -10,7 +10,7 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 
 | 协议 | Tokio 后端 | Compio 后端 | 备注 |
 |---|---|---|---|
-| **TCP** | `tokio::net::TcpListener` + `proxy-protocol-rs` | `compio::net::TcpListener` | 两端均成熟 |
+| **TCP** | `tokio::net::TcpListener` + `proxy-protocol-rs` | `compio::net::TcpListener`（第一步仅 TCP；无入口/出口 PP） | 两端均成熟 |
 | **KCP** | `kcp 0.5.3` sans-IO + 自建 UDP mux（见 ADR-0020；不用内置 AES/FEC） | 无现成 crate，基于同一 sans-IO 状态机 + `compio::net::UdpSocket` 自定义驱动 | Compio 侧为主要工程成本 |
 | **QUIC** | `quinn`（基于 `quinn-proto`） | `compio-quic`（基于 `quinn-proto`） | 双运行时支持最完整，共享协议核心 |
 
@@ -33,6 +33,8 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 > 2026-11-20：TCP 入口的 PP 实现由 `proxy-protocol-rs` 改为 `proxy-header`（运行时无关，ADR-0015）；上表相应单元格按此理解。
 >
 > 同一构建只选一个后端列（ADR-0017）；表里的 Tokio 与 Compio 两列不能在同一个二进制中同时存在。
+>
+> 2026-12-15 P5 第一步：Compio 后端已打通 TCP 控制注册与数据连接池（固定 `N`，TCP 转发）。2026-12-22 补齐共享握手/`Attach` 失败限速、未实现 PP/`auto`/多公钥配置的 fail-closed 启动门禁、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空。UDP 转发、入口/出口 PP、`auto` 扩缩、QUIC/KCP 仍在 P5 后续/P6（`compio-quic` 与 Compio KCP 尚未接入）。
 
 ## 备选方案
 

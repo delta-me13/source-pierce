@@ -1,6 +1,6 @@
 //! Compio 的 TCP 传输。
 //!
-//! 骨架阶段直接复用 `compio::net::TcpStream`；与 Tokio 侧保持同形接口。
+//! 直接复用 `compio::net::TcpStream`；与 Tokio 侧保持同形接口。
 //! `spawn_connection` 刻意不加 `Send` 约束，符合 thread-per-core 模型。
 
 use std::future::Future;

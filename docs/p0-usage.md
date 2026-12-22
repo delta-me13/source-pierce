@@ -1,6 +1,6 @@
-# P4 使用说明（Tokio + TCP/KCP/QUIC）
+# P4 使用说明（Tokio + TCP/KCP/QUIC；Compio 第一步仅 TCP）
 
-- 状态：P4 可用，2026-11-28
+- 状态：P4 可用（2026-11-28）；P5 第一步已落地（2026-12-15，Compio + TCP）
 - 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD（TCP/KCP）、zstd、
   控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol、
   UDP 转发（分片/映射/队列/限额/空闲回收）、UDP 出口 PP v2、
@@ -8,9 +8,13 @@
   控制/数据连接重连退避、握手/Attach 失败限速、流空闲超时、
   **QUIC 传输（自签证书 + SPKI pin、ALPN `srcp/1`、一连接一双向流、池上限 16）**、
   **KCP 传输（`kcp 0.5.3` sans-IO + 自建 UDP mux、单 socket 多 conv、池上限 16）**
-- 未包含：Compio 运行时（P5/P6）、控制面高可用、指标/管理面
+- Compio 后端（P5 第一步）：TCP 控制握手/注册/心跳、固定 `N` 数据连接池、
+  TCP 隧道双向转发（三层流控与会话级共享本地准入）、握手/`Attach` 失败限速与
+  封禁、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空；UDP、入口/出口 PP、
+  `auto` 扩缩、QUIC/KCP 留待 P5/P6 后续（未实现的 PP/`auto`/多公钥等配置启动时拒绝）
+- 未包含：控制面高可用、指标/管理面
 
-> 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P4 更新。
+> 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P4 与 P5 第一步更新。
 
 ## 1. 构建
 
@@ -18,9 +22,64 @@
 cargo build -p srcp-server -p srcp-client
 cargo test --workspace
 bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/QUIC 传输、UDP echo、出口/入口 PP、限额与重连
+bash tests/e2e_compio.sh   # Compio 后端 TCP echo（需先按「Compio 后端」一节构建；默认读 target-compio）
 ```
 
-默认启用 Tokio 后端。Compio 构建目前只保留骨架，运行时会明确提示暂不支持（P5/P6）。
+默认启用 Tokio 后端。Compio 后端目前实现 **TCP** 链路（P5 第一步），
+构建与配置见下文「Compio 后端」。
+
+### Compio 后端（P5 第一步：仅 TCP）
+
+```bash
+CARGO_TARGET_DIR=target-compio cargo clippy -p srcp-transport -p srcp-server -p srcp-client \
+  --no-default-features --features compio-backend --all-targets -- -D warnings
+CARGO_TARGET_DIR=target-compio cargo test -p srcp-transport -p srcp-server -p srcp-client \
+  --no-default-features --features compio-backend
+CARGO_TARGET_DIR=target-compio cargo build -p srcp-server -p srcp-client \
+  --no-default-features --features compio-backend
+bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默认 target-compio
+```
+
+- 后端在编译期互斥：换后端 = 重新构建并换二进制，配置里没有 `backend` 字段；
+  可用 `--version` 确认二进制编译进去的后端（`backend = compio`）。
+- 服务端只监听 `listen_tcp`，**至少一个 identity 配置 `listen_tcp`**；仅配置
+  `listen_kcp`/`listen_quic` 时启动报「没有可监听的 TCP 控制地址」；
+  `proto = "udp"` 的隧道会被跳过并打印提示，不会绑定其 `remote_port`；
+- **配置门禁（fail-closed）**：Compio 二进制不再静默忽略下列未实现的安全/行为相关配置，
+  命中即启动报错并提示改用 Tokio 后端或关闭对应项：
+  - 服务端：`server.trusted_proxies` 非空、TCP 隧道的 `proxy_protocol = "v1"/"v2"`
+    或其 `proxy_protocol_port`（入口 PP 未实现）；
+  - 客户端：`transport = "quic"/"kcp"`、任一隧道 `proxy_protocol = "v1"/"v2"`（出口 PP
+    未实现）、`data_connections = "auto"`（扩缩未实现）、`server_public_key` 配置多把
+    公钥（轮换未实现）；
+  - 服务端 `proto = "udp"` 的隧道与 `listen_kcp`/`listen_quic`、以及 `[server.kcp]`、
+    `[client.kcp]` 参数仍按原行为忽略：UDP 隧道在启动时跳过并打印提示，不绑定端口；
+    这些属于显式跳过或未使用传输的配置，不是入口/出口 PP 那样的安全语义降级；
+- **安全限速（与 Tokio 共用的 `srcp-server::limiter`）**：服务端在认证前占用握手槽，
+  全局 1024、单 IP 16 个并发半开；只对 MAC 验证后的 `Auth` 失败（`BadMac`）记账并单发
+  `HandshakeError`，预认证失败不记账、不回应；数据连接首帧 `Attach` 非法/会话不存在/
+  凭证错误/会话已关闭均记账并回 `GoAway`；失败按 CIDR 前缀聚合（IPv4 /24、IPv6 /64），
+  令牌桶 10、约 6 s 恢复 1 个，耗尽后封禁 30 s，封禁期内新握手不进入认证；
+- 数据连接池只支持固定条数：固定值 `N` 与服务端
+  `max_data_connections_per_client` 取较小值；`auto` 已被配置门禁拒绝，不再按 `pool.min`
+  静默降级；
+- 已实现：TCP 控制连接握手/注册/`Ping`/`Pong`（收到 `GoAway` 时结束该会话）、
+  控制连接断线后退避重连、每条数据连接独立握手与 `Attach`、服务端按活跃流最少
+  + 轮询分配、`Open`/`OpenAck`/`Data`/`WindowUpdate`/`Close`、流/连接窗口与
+  `buffer_bytes` 本地准入、每条流 300 s 空闲超时、控制/数据连接 90 s 空闲判定；
+- 本地准入：服务端按客户端跨数据连接共享、客户端按会话跨数据连接共享，大小
+  均取握手协商后的 `buffer_bytes`（与 Tokio 侧一致）；
+- **尚未实现**：UDP 转发、入口/出口 PROXY protocol（启动时拒绝相关配置）、`auto` 池扩缩
+  （启动时拒绝）、QUIC/KCP 传输、多公钥轮换（启动时拒绝）；入口 PP 未实现意味着
+  Compio 服务端只能直连，启用入口 PP 的配置会启动失败而不是被当作直连放行；
+- 优雅关闭：Compio 服务端收到 Ctrl+C 后停止接受新连接，并给每个活跃会话的数据连接
+  发送 `GoAway{normal}`，有界排空 5 s 后退出；数据连接收到 `GoAway{scale_down}` 时
+  停止分配新流并在 30 s 内等待现有流排空（与 Tokio 对齐）；控制连接收到 `GoAway`
+  结束会话并按退避重连；
+- Compio 侧控制与数据连接退避为 1 s → 60 s 指数退避（±20% 抖动，稳定 10 s 重置，
+  `GoAway{scale_down}`/主动关闭不重试）；`tests/e2e_compio.sh` 冒烟覆盖顺序
+  64 KiB/1 MiB/4 MiB、并发流争用与半关闭；`cargo test` 补充了帧粘拆包/大帧、`Notify`、
+  握手限速/记账、配置门禁与关闭广播的单元/集成回归；E2E 未覆盖故障注入；
 
 ## 2. 生成身份密钥与 token
 
@@ -324,7 +383,7 @@ curl -v http://203.0.113.10:2222/
 
 ## 7. P4 明确限制
 
-- QUIC/KCP 目前只有 Tokio 后端，Compio 的 QUIC 属 P5、KCP 属 P6；
+- TCP 的 Tokio 与 Compio 后端均已可用（Compio 仅第一步）；QUIC/KCP 目前只有 Tokio 后端，Compio 的 QUIC 属 P5 后续、KCP 属 P6；
 - 服务端进程被 kill 时不会发送 QUIC `CONNECTION_CLOSE`，客户端要等
   `max_idle_timeout` 60 s 才把控制连接判死，因此 QUIC 重连明显慢于 TCP；
   quinn 0.11 不暴露 session resumption 命中状态，日志无法记录；
@@ -349,7 +408,10 @@ curl -v http://203.0.113.10:2222/
 - 控制连接重连会重建数据连接池；数据连接槽也会独立退避重连，但 **v1 不恢复已建流**，
   失败的连接上的访客流会断开；
 - 没有指标/管理面；日志为 stderr 文本，已带 `conn_id`/`stream_id`；
-- Compio 构建可编译但不能运行 P2 服务端/客户端，运行时从 P5 开始。
+- **Compio 后端目前仅支持 TCP（P5 第一步）**：控制连接 / 固定 `N` 数据连接池 /
+  TCP 隧道双向转发、握手/`Attach` 失败限速、服务端 Ctrl+C 优雅关闭与
+  `GoAway{scale_down}` 排空已对齐；其余能力（UDP、入口/出口 PP、`auto` 扩缩、
+  QUIC/KCP）留待 P5/P6 后续，相关未实现配置在启动时 fail-closed。
 
 ## 8. 安全注意
 

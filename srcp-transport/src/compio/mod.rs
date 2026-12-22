@@ -7,6 +7,14 @@
 pub mod tcp;
 
 #[cfg(feature = "tcp")]
+pub mod framed;
+
+pub mod support;
+
+#[cfg(feature = "tcp")]
+pub use framed::{FramedRead, FramedStream, FramedWrite};
+pub use support::Notify;
+#[cfg(feature = "tcp")]
 pub use tcp::{Listener, Stream, accept, connect, spawn_connection};
 
 /// 编译进来的后端名称，用于启动日志与 `--version`。
