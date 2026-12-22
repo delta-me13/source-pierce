@@ -67,7 +67,9 @@ Compio 二进制当前支持 TCP（控制连接握手/注册/心跳 + 固定 `N`
 客户端 `transport` 须为 `tcp`；服务端只使用 `listen_tcp`（至少需要一个 TCP 控制地址），
 UDP 隧道会被跳过；数据连接池只支持固定 `N`（受服务端上限收敛）；入口/出口 PP、`auto`、
 多公钥等尚未实现的配置会在启动时显式报错。详见[使用说明](docs/p0-usage.md)的「Compio 后端」一节。
-独立冒烟：`bash tests/e2e_compio.sh`（需先按上面的命令构建）。
+独立冒烟：`bash tests/e2e_compio.sh`（顺序/并发/4 MiB/半关闭、服务端强杀后重连重建、
+Ctrl+C 优雅关闭后重启恢复）；跨后端互通：`bash tests/e2e_compio_interop.sh`
+（需同时具备两套二进制，覆盖 Tokio 服务端↔Compio 客户端与 Compio 服务端↔Tokio 客户端）。
 
 ### 后端是编译期的
 
@@ -114,5 +116,6 @@ CARGO_TARGET_DIR=target-compio cargo test -p srcp-transport -p srcp-server -p sr
   --no-default-features --features compio-backend
 CARGO_TARGET_DIR=target-compio cargo build -p srcp-server -p srcp-client \
   --no-default-features --features compio-backend
-bash tests/e2e_compio.sh         # Compio TCP echo（顺序 + 并发 + 4 MiB + 半关闭）
+bash tests/e2e_compio.sh         # Compio TCP echo（顺序 + 并发 + 4 MiB + 半关闭 + 重启重连 + 优雅关闭）
+bash tests/e2e_compio_interop.sh # Tokio↔Compio 两个方向跨后端互通（需先构建两套二进制）
 ```

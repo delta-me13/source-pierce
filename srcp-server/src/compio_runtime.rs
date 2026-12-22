@@ -39,7 +39,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -83,6 +83,8 @@ const READ_CHUNK: usize = 16 * 1024;
 /// 优雅关闭的有界排空窗口：停止接受新连接并发送 `GoAway{normal}` 后，
 /// 给在途工作与通知帧一个有限时间再退出。
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+/// 收到客户端 `GoAway{scale_down}` 后允许在途流继续完成的最长时间。
+const DRAIN_AFTER_SCALE_DOWN: Duration = Duration::from_secs(30);
 
 /// 启动 Compio 服务端运行时（单线程 thread-per-core）。
 pub fn run(config: Config) -> Result<()> {
@@ -560,21 +562,31 @@ impl DataConnection {
     }
 
     /// 非阻塞占用本地准入额度。
-    fn try_admission(&self, amount: u32) -> Option<BudgetLease> {
+    fn try_admission(self: &Arc<Self>, stream_id: u32, amount: u32) -> Option<BudgetLease> {
         self.admission.try_lease(amount).map(|lease| BudgetLease {
             lease: Some(lease),
             notify: self.admission_notify.clone(),
+            credit: Some(ReceiveCredit {
+                connection: Arc::downgrade(self),
+                stream_id,
+                amount,
+            }),
         })
     }
 
     /// 等待并占用本地准入额度；额度释放时由 `admission_notify` 唤醒。
-    async fn acquire_admission(&self, amount: u32) -> BudgetLease {
+    async fn acquire_admission(self: &Arc<Self>, stream_id: u32, amount: u32) -> BudgetLease {
         loop {
             let notified = self.admission_notify.notified();
             if let Some(lease) = self.admission.try_lease(amount) {
                 return BudgetLease {
                     lease: Some(lease),
                     notify: self.admission_notify.clone(),
+                    credit: Some(ReceiveCredit {
+                        connection: Arc::downgrade(self),
+                        stream_id,
+                        amount,
+                    }),
                 };
             }
             notified.await;
@@ -627,12 +639,42 @@ impl DataConnection {
 struct BudgetLease {
     lease: Option<AdmissionLease>,
     notify: Arc<Notify>,
+    /// 该帧从连接接收窗口扣除的字节。租约无论因写出成功还是被丢弃而
+    /// 析构，都把连接级（流仍在册时也含流级）信用回填并发送 `WindowUpdate`。
+    credit: Option<ReceiveCredit>,
+}
+
+#[derive(Debug)]
+struct ReceiveCredit {
+    connection: Weak<DataConnection>,
+    stream_id: u32,
+    amount: u32,
 }
 
 impl Drop for BudgetLease {
     fn drop(&mut self) {
         drop(self.lease.take());
         self.notify.notify_waiters();
+        if let Some(credit) = self.credit.take()
+            && let Some(connection) = credit.connection.upgrade()
+        {
+            let (stream_grant, connection_grant) =
+                connection.restore_receive(credit.stream_id, credit.amount);
+            if stream_grant > 0 {
+                connection.send(
+                    FrameType::WindowUpdate,
+                    credit.stream_id,
+                    encode_window_update(stream_grant).to_vec(),
+                );
+            }
+            if connection_grant > 0 {
+                connection.send(
+                    FrameType::WindowUpdate,
+                    0,
+                    encode_window_update(connection_grant).to_vec(),
+                );
+            }
+        }
     }
 }
 
@@ -1465,6 +1507,11 @@ async fn data_loop(
 ) -> CoreResult<()> {
     let mut ping = time::interval(CONTROL_PING);
     let mut last_rx = Instant::now();
+    // `GoAway{scale_down}` 的排空截止时间：不能在该帧分支里阻塞等待，
+    // 否则帧循环停止读取，已有流的 Close/Data/WindowUpdate 永远无法处理，
+    // 排空必然拖满 30 s 后把在途流一并掐断。改为记录截止时间，由循环的
+    // 独立分支在「活跃流清零或截止时间到」时退出。
+    let mut drain_deadline: Option<Instant> = None;
 
     // 专用帧读取任务：读取 future 由本任务持有，不会在 select! 中被取消
     // （compio 提交的 op 被 drop 时会取消，可能丢失已就绪的帧）。每读完一帧
@@ -1495,6 +1542,7 @@ async fn data_loop(
         }
         select_biased! {
             _ = closed_notified.fuse() => return Ok(()),
+            _ = drain_until(connection, drain_deadline).fuse() => return Ok(()),
             _ = ping.tick().fuse() => {
                 if last_rx.elapsed() > CONTROL_IDLE {
                     return Err(Error::Malformed("数据连接空闲超时"));
@@ -1531,7 +1579,9 @@ async fn data_loop(
                                 return Err(error);
                             }
                         }
-                        let lease = connection.acquire_admission(frame.payload().len() as u32).await;
+                        let lease = connection
+                            .acquire_admission(stream_id, frame.payload().len() as u32)
+                            .await;
                         if let Some(tx) = connection.stream_tx(stream_id)
                             && tx
                                 .unbounded_send(StreamEvent::Data {
@@ -1579,19 +1629,11 @@ async fn data_loop(
                         let goaway = srcp_core::session::GoAway::decode(frame.payload())?;
                         if goaway.code == GoAwayCode::ScaleDown {
                             connection.draining.store(true, Ordering::Relaxed);
-                            let deadline = Instant::now() + Duration::from_secs(30);
-                            while connection.active_streams() > 0 {
-                                let remaining =
-                                    deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    break;
-                                }
-                                let _ = time::timeout(
-                                    remaining.min(Duration::from_secs(1)),
-                                    connection.stream_notify.notified(),
-                                )
-                                .await;
+                            if connection.active_streams() == 0 {
+                                return Ok(());
                             }
+                            drain_deadline = Some(Instant::now() + DRAIN_AFTER_SCALE_DOWN);
+                            continue;
                         }
                         return Ok(());
                     }
@@ -1608,6 +1650,27 @@ async fn data_loop(
                 }
             }
         }
+    }
+}
+
+/// `GoAway{scale_down}` 后的排空等待：活跃流全部结束即返回，最迟等到
+/// `deadline`（30 s）。`None` 时永久挂起，让循环继续正常收发帧。
+async fn drain_until(connection: &DataConnection, deadline: Option<Instant>) {
+    let Some(deadline) = deadline else {
+        futures_util::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if connection.active_streams() == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        // 轮询而非依赖单个通知：避免错过「检查之后、等待之前」的移除通知。
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        time::sleep(slice).await;
     }
 }
 
@@ -1729,33 +1792,23 @@ async fn handle_visitor(
     // 专用 writer 任务：把收到的数据顺序写入访客 socket。中继循环因此不再
     // 阻塞在 socket 写上，避免「中继忙着写访客、访客侧又阻塞在写」的双向
     // 背压死锁。写完并释放准入 lease 后再归还接收信用。
+    // writer 写失败时立即通知中继，避免继续读取访客并静默丢数据或滞留到空闲超时。
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let writer_notify = Arc::new(Notify::new());
+    let writer_failed_flag = writer_failed.clone();
+    let writer_notify_flag = writer_notify.clone();
     let writer_data = connection.clone();
     let writer = spawn_connection(async move {
         while let Ok(command) = write_rx.recv().await {
             match command {
                 VisitorWrite::Data { bytes, lease } => {
-                    let amount = bytes.len() as u32;
                     if let Err(error) = visitor_write.write_all(bytes).await.0 {
                         eprintln!("conn={} 写访客失败：{error}", writer_data.id);
+                        writer_failed_flag.store(true, Ordering::Relaxed);
+                        writer_notify_flag.notify_waiters();
                         break;
                     }
                     drop(lease);
-                    let (stream_grant, connection_grant) =
-                        writer_data.restore_receive(stream_id, amount);
-                    if stream_grant > 0 {
-                        writer_data.send(
-                            FrameType::WindowUpdate,
-                            stream_id,
-                            encode_window_update(stream_grant).to_vec(),
-                        );
-                    }
-                    if connection_grant > 0 {
-                        writer_data.send(
-                            FrameType::WindowUpdate,
-                            0,
-                            encode_window_update(connection_grant).to_vec(),
-                        );
-                    }
                 }
                 VisitorWrite::Shutdown => {
                     let _ = visitor_write.shutdown().await;
@@ -1769,6 +1822,7 @@ async fn handle_visitor(
     let mut local_done = false;
     let mut remote_done = false;
     let mut reset = false;
+    let mut remote_rst = false;
     let mut close_status = Status::Canceled;
     let mut last_activity = Instant::now();
     let mut read_pending = false;
@@ -1779,7 +1833,12 @@ async fn handle_visitor(
     loop {
         let closed_notified = connection.notify.notified();
         let window_notified = connection.window_notify.notified();
+        let writer_notified = writer_notify.notified();
         if local_done && remote_done {
+            break;
+        }
+        if writer_failed.load(Ordering::Relaxed) {
+            reset = true;
             break;
         }
         if connection.closed.load(Ordering::Relaxed) {
@@ -1852,6 +1911,9 @@ async fn handle_visitor(
                 reset = true;
                 break;
             }
+            _ = writer_notified.fuse() => {
+                // writer 失败路径会置 writer_failed 并 notify；回到循环顶部统一处理。
+            }
             _ = window_notified.fuse() => {}
             _ = time::sleep_until(last_activity + STREAM_IDLE).fuse() => {
                 close_status = Status::IdleTimeout;
@@ -1891,6 +1953,10 @@ async fn handle_visitor(
                     }
                     Ok(StreamEvent::Close(close)) => {
                         if close.is_rst() {
+                            // 对端 RST：立即释放，取消 writer（丢弃双向缓冲），
+                            // 不再回应 RST，也不等待 writer 排空。
+                            remote_rst = true;
+                            reset = true;
                             break;
                         }
                         remote_done = true;
@@ -1915,7 +1981,7 @@ async fn handle_visitor(
     } else {
         let _ = writer.await;
     }
-    if reset && !local_done {
+    if reset && !local_done && !remote_rst {
         connection.send(
             FrameType::Close,
             stream_id,
@@ -2112,6 +2178,102 @@ mod tests {
         });
     }
 
+    /// 回归（接线层）：篡改 `Auth` 的客户端经真实 `handle_connection` 路径
+    /// 必须被记一次失败并只收到一个 `HandshakeError` 诊断帧；这覆盖
+    /// `mac_verified` 分支的限速记账接线，避免只测 `server_handshake` 而漏掉
+    /// 接线回归。
+    #[test]
+    fn compio_handle_connection_records_post_mac_failure_and_replies_once() {
+        let runtime = Runtime::new().expect("Compio 运行时");
+        runtime.block_on(async {
+            let fixture = handshake_app();
+            let listener = Listener::bind("127.0.0.1:0").await.expect("绑定回环端口");
+            let address = listener.local_addr().expect("监听地址");
+            let identity = fixture.identity.clone();
+            let token = fixture.token.clone();
+            let client = spawn_client(address, move |mut client| {
+                let rng = SystemRandom::new();
+                let mut handshake =
+                    ClientHandshake::new(client_config(identity.public, &token.secret))
+                        .expect("客户端握手");
+                let hello = handshake.start(&rng).expect("Hello");
+                client.write_frame(&hello);
+                let ack = client.read_frame().expect("读取 HelloAck");
+                let auth = handshake.on_hello_ack(&ack).expect("Auth");
+                client.write_tampered_auth(&auth);
+                let error_frame = client.read_frame().expect("应收到 HandshakeError");
+                assert_eq!(error_frame.frame_type(), FrameType::HandshakeError);
+                let diagnostic =
+                    HandshakeError::decode(error_frame.payload()).expect("解码 HandshakeError");
+                assert_eq!(diagnostic.status, Status::BadMac);
+                // 只应收到一个诊断帧，随后连接关闭（EOF）。
+                let error = client.read_frame().expect_err("回应后应关闭连接");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            });
+            let (stream, peer) = accept(&listener).await.expect("接受连接");
+            let app = fixture.app.clone();
+            let allowed = fixture.allowed.clone();
+            let task =
+                spawn_connection(
+                    async move { handle_connection(app, stream, peer, allowed).await },
+                );
+            let result = time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("handle_connection 应结束")
+                .expect("任务不应被取消");
+            assert!(result.is_err(), "篡改 Auth 的握手必须失败");
+            client.join().expect("客户端线程不应 panic");
+            assert!(
+                fixture.app.limiter.failure_recorded(peer.ip()),
+                "经 handle_connection 的 MAC 失败必须记账"
+            );
+            // 未达到封禁阈值：只记一次失败。
+            assert!(!fixture.app.limiter.is_blocked(peer.ip()));
+        });
+    }
+
+    /// 回归（接线层）：未知 identity 的预认证失败经 `handle_connection` 不记账、
+    /// 不回应（客户端读到 EOF）。
+    #[test]
+    fn compio_handle_connection_does_not_record_pre_mac_failure() {
+        let runtime = Runtime::new().expect("Compio 运行时");
+        runtime.block_on(async {
+            let fixture = handshake_app();
+            let listener = Listener::bind("127.0.0.1:0").await.expect("绑定回环端口");
+            let address = listener.local_addr().expect("监听地址");
+            let rng = SystemRandom::new();
+            let (other_key, _) = IdentityKey::generate(&rng).expect("生成另一个身份");
+            let other_public = *other_key.public();
+            let token = fixture.token.clone();
+            let client = spawn_client(address, move |mut client| {
+                let mut handshake =
+                    ClientHandshake::new(client_config(other_public, &token.secret))
+                        .expect("客户端握手");
+                let hello = handshake.start(&rng).expect("Hello");
+                client.write_frame(&hello);
+                let error = client.read_frame().expect_err("预认证失败不应收到回应帧");
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            });
+            let (stream, peer) = accept(&listener).await.expect("接受连接");
+            let app = fixture.app.clone();
+            let allowed = fixture.allowed.clone();
+            let task =
+                spawn_connection(
+                    async move { handle_connection(app, stream, peer, allowed).await },
+                );
+            let result = time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("handle_connection 应结束")
+                .expect("任务不应被取消");
+            assert!(result.is_err(), "未知 identity 必须握手失败");
+            client.join().expect("客户端线程不应 panic");
+            assert!(
+                !fixture.app.limiter.failure_recorded(peer.ip()),
+                "预认证失败不记账"
+            );
+        });
+    }
+
     /// 预认证失败（未知 identity）：不记账、不回应，客户端读到 EOF。
     #[test]
     fn compio_pre_mac_failure_does_not_record_or_echo() {
@@ -2298,4 +2460,180 @@ mod tests {
     }
 
     const GIB_32: u32 = 32 * 1024 * 1024;
+
+    fn test_data_connection(tx: mpsc::UnboundedSender<Outbound>) -> Arc<DataConnection> {
+        Arc::new(DataConnection {
+            id: 1,
+            tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            next_stream: AtomicU32::new(0),
+            streams: Mutex::new(HashMap::new()),
+            max_frame: 16 * 1024,
+            stream_window: 256 * 1024,
+            connection_send: Mutex::new(8 * 1024 * 1024),
+            connection_max: MAX_CONNECTION_WINDOW,
+            window_notify: Notify::new(),
+            stream_notify: Notify::new(),
+            draining: AtomicBool::new(false),
+            recv_connection: Mutex::new(8 * 1024 * 1024),
+            connection_recv_initial: 8 * 1024 * 1024,
+            stream_recv_initial: 256 * 1024,
+            admission: Arc::new(Admission::new(32 * 1024 * 1024)),
+            admission_notify: Arc::new(Notify::new()),
+        })
+    }
+
+    fn drain_window_updates(rx: &mut mpsc::UnboundedReceiver<Outbound>) -> Vec<(u32, u32)> {
+        let mut updates = Vec::new();
+        while let Ok(outbound) = rx.try_recv() {
+            if let Outbound::Frame {
+                frame_type,
+                stream_id,
+                payload,
+                ..
+            } = outbound
+                && frame_type == FrameType::WindowUpdate
+            {
+                updates.push((
+                    stream_id,
+                    decode_window_update(&payload).expect("解码 WindowUpdate"),
+                ));
+            }
+        }
+        updates
+    }
+
+    /// 回归：流被重置/丢弃时，已从连接接收窗口扣除的字节必须通过
+    /// `BudgetLease::drop` 回填并发 `WindowUpdate`，不能永久泄漏窗口。
+    #[test]
+    fn dropped_data_lease_restores_receive_window() {
+        let (tx, mut rx) = mpsc::unbounded();
+        let connection = test_data_connection(tx);
+        let (stream_tx, mut stream_rx) = mpsc::unbounded();
+        let stream_id = connection
+            .allocate(stream_tx, Proto::Tcp)
+            .expect("分配 stream_id");
+
+        // 模拟收到 100 KiB 的 Data 帧并占用准入。
+        let amount = 100 * 1024u32;
+        assert!(
+            connection
+                .consume_receive(stream_id, amount)
+                .expect("窗口足够")
+        );
+        let lease = connection
+            .try_admission(stream_id, amount)
+            .expect("准入足够");
+        assert_eq!(
+            *connection.recv_connection.lock().unwrap(),
+            8 * 1024 * 1024 - amount
+        );
+
+        // 流被移除（RST/断开）：中继丢弃事件与 lease，lease 析构应回填窗口。
+        connection.remove_stream(stream_id);
+        drop(lease);
+        assert!(
+            stream_rx.try_recv().is_err(),
+            "移除流后该流的发送端已关闭，事件通道应断开"
+        );
+        assert_eq!(*connection.recv_connection.lock().unwrap(), 8 * 1024 * 1024);
+        assert_eq!(connection.admission.used(), 0, "准入额度同样归还");
+
+        let updates = drain_window_updates(&mut rx);
+        let connection_grant: u32 = updates
+            .iter()
+            .filter(|(id, _)| *id == 0)
+            .map(|(_, delta)| *delta)
+            .sum();
+        assert_eq!(
+            connection_grant, amount,
+            "连接级接收窗口应回填 {amount} 字节"
+        );
+        assert!(
+            updates.iter().all(|(id, _)| *id != stream_id),
+            "流已移除，不再为它回填流级窗口"
+        );
+    }
+
+    /// 回归：正常写出后释放 lease 同样回填流级与连接级窗口（不能重复回填）。
+    #[test]
+    fn written_data_lease_restores_stream_and_connection_window_once() {
+        let (tx, mut rx) = mpsc::unbounded();
+        let connection = test_data_connection(tx);
+        let (stream_tx, _stream_rx) = mpsc::unbounded();
+        let stream_id = connection
+            .allocate(stream_tx, Proto::Tcp)
+            .expect("分配 stream_id");
+        let amount = 64 * 1024u32;
+        assert!(
+            connection
+                .consume_receive(stream_id, amount)
+                .expect("窗口足够")
+        );
+        let lease = connection
+            .try_admission(stream_id, amount)
+            .expect("准入足够");
+        drop(lease);
+        let updates = drain_window_updates(&mut rx);
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|(id, _)| *id == stream_id)
+                .map(|(_, d)| *d)
+                .sum::<u32>(),
+            amount
+        );
+        assert_eq!(
+            updates
+                .iter()
+                .filter(|(id, _)| *id == 0)
+                .map(|(_, d)| *d)
+                .sum::<u32>(),
+            amount
+        );
+        // 已恢复正常值，重复析构不存在；再取一个新 lease 不应多回填。
+        assert_eq!(*connection.recv_connection.lock().unwrap(), 8 * 1024 * 1024);
+        assert_eq!(connection.active_streams(), 1);
+    }
+
+    /// 回归：收到 `GoAway{scale_down}` 时不阻塞帧循环，已有流完成后立即返回；
+    /// 无活跃流时立即返回。
+    #[test]
+    fn scale_down_drain_waits_for_streams_without_blocking_frame_loop() {
+        let runtime = Runtime::new().expect("Compio 运行时");
+        runtime.block_on(async {
+            let (tx, _rx) = mpsc::unbounded();
+            let connection = test_data_connection(tx);
+            let (stream_tx, _stream_rx) = mpsc::unbounded();
+            let stream_id = connection
+                .allocate(stream_tx, Proto::Tcp)
+                .expect("分配 stream_id");
+
+            // 活跃流未结束时，drain_until 不应提前返回，但也不能阻塞其它任务。
+            let drain_task = spawn_connection({
+                let connection = connection.clone();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                async move { drain_until(&connection, Some(deadline)).await }
+            });
+            time::sleep(Duration::from_millis(80)).await;
+            assert!(!drain_task.is_finished(), "仍有活跃流时不应结束排空");
+
+            // 模拟流在排空期间完成被移除：排空任务应立即（≤ 200 ms）完成，
+            // 而不是拖到 30 s 截止时间。
+            connection.remove_stream(stream_id);
+            time::timeout(Duration::from_millis(500), drain_task)
+                .await
+                .expect("活跃流清零后应立即完成排空")
+                .expect("排空任务不应被取消");
+
+            // 无活跃流时立即完成。
+            time::timeout(
+                Duration::from_millis(100),
+                drain_until(&connection, Some(Instant::now() + Duration::from_secs(30))),
+            )
+            .await
+            .expect("无活跃流应立即完成");
+        });
+    }
 }

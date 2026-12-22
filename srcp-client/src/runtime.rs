@@ -81,11 +81,16 @@ async fn serve(config: Config) -> Result<()> {
     };
     let mut backoff = ReconnectBackoff::new();
     loop {
-        let registered = Arc::new(AtomicBool::new(false));
-        match run_session(config.clone(), registered.clone(), dialer.clone()).await {
+        let registered_at = Arc::new(Mutex::new(None::<Instant>));
+        let outcome = run_session(config.clone(), registered_at.clone(), dialer.clone()).await;
+        match outcome {
             Ok(()) => return Ok(()),
             Err(error) => {
-                if registered.load(Ordering::Relaxed) {
+                // 退避重置以「注册完成后稳定存活 ≥ 10 s」为准（与数据连接槽
+                // 一致）：若只按是否注册过重置，服务端刚注册即断开会让客户端
+                // 永远停在 0.8–1.2 s 重试，形成固定频率的重连风暴。
+                let registered_stable = registered_at.lock().ok().and_then(|at| *at);
+                if control_backoff_should_reset(registered_stable, Instant::now()) {
                     backoff.reset();
                 }
                 let delay = backoff.next_delay();
@@ -101,7 +106,7 @@ async fn serve(config: Config) -> Result<()> {
 
 async fn run_session(
     config: Arc<Config>,
-    registered: Arc<AtomicBool>,
+    registered_at: Arc<Mutex<Option<Instant>>>,
     dialer: Arc<Dialer>,
 ) -> Result<()> {
     let (established, cipher, control_read, control_write) =
@@ -146,7 +151,7 @@ async fn run_session(
         control_open,
         control,
         established.buffer_bytes,
-        registered,
+        registered_at,
         dialer,
     )
     .await
@@ -518,7 +523,7 @@ async fn serve_inner(
     mut control_open: SessionRead,
     control: Arc<Connection>,
     buffer_bytes: u32,
-    registered: Arc<AtomicBool>,
+    registered_at: Arc<Mutex<Option<Instant>>>,
     dialer: Arc<Dialer>,
 ) -> Result<()> {
     let entries: Vec<RegisterEntry> = config
@@ -543,7 +548,9 @@ async fn serve_inner(
         "注册完成，session={session_id}，tunnel={}，max_data_connections={max_data_connections}",
         config.tunnels.len()
     );
-    registered.store(true, Ordering::Relaxed);
+    if let Ok(mut slot) = registered_at.lock() {
+        *slot = Some(Instant::now());
+    }
 
     let mut control_task = tokio::spawn(control_loop(
         control_read,
@@ -707,6 +714,12 @@ fn data_goaway_exit(code: GoAwayCode) -> DataExit {
     } else {
         DataExit::Failed
     }
+}
+
+/// 控制连接退避是否应重置：必须已经 `Register` 成功，且自注册起稳定存活
+/// 至少 `DATA_CONNECTION_STABLE`（10 s），与数据连接槽的判据一致。
+fn control_backoff_should_reset(registered_at: Option<Instant>, now: Instant) -> bool {
+    registered_at.is_some_and(|at| now.saturating_duration_since(at) >= DATA_CONNECTION_STABLE)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2143,6 +2156,27 @@ mod tests {
         ] {
             assert_eq!(data_goaway_exit(code), DataExit::Failed);
         }
+    }
+
+    /// 回归：控制连接退避只在「注册后稳定存活 ≥ 10 s」时重置；未注册或
+    /// 注册后立即断开必须继续沿用当前退避档位（避免固定 1 s 重连风暴）。
+    #[test]
+    fn control_backoff_resets_only_after_registered_stability() {
+        let now = Instant::now();
+        assert!(!control_backoff_should_reset(None, now));
+        assert!(!control_backoff_should_reset(Some(now), now));
+        assert!(!control_backoff_should_reset(
+            Some(now - Duration::from_secs(1)),
+            now
+        ));
+        assert!(control_backoff_should_reset(
+            Some(now - DATA_CONNECTION_STABLE),
+            now
+        ));
+        assert!(control_backoff_should_reset(
+            Some(now - Duration::from_secs(11)),
+            now
+        ));
     }
 
     #[test]

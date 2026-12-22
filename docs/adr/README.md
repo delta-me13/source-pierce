@@ -51,6 +51,7 @@
 | 2026-12-15 | 提出 ADR-0021（KCP 无状态 cookie 可达性预认证）与协议改动方案草案；同日评审通过转「已接受」并实施：mux 级 `cmd=90` cookie 包、HMAC-SHA256 密封（绑定地址/conv/时间/nonce）、TTL 30 s、密钥 5 min 轮换、`[server.kcp] cookie` 默认开启 | ADR-0021、protocol/kcp-cookie-proposal |
 | 2026-12-15 | P5 第一步落地：Compio + TCP 控制连接握手/注册/心跳、固定 `N` 数据连接池、`Attach` 与 TCP 隧道双向转发（复用 `srcp-core` 握手/帧/流控原语；范围仅 TCP，UDP/PP/限速/`auto`/QUIC/KCP/优雅关闭留待后续） | ADR-0010、0017、0005、p0-usage |
 | 2026-12-22 | P5 第一步补齐：握手/`Attach` 失败限速提取为运行时无关 `limiter` 并接入 Compio；未实现 PP、`auto`、多公钥等配置启动 fail-closed；Compio 服务端 Ctrl+C 优雅关闭与两端 `GoAway{scale_down}` 排空；客户端共享协商 `buffer_bytes` 准入与带抖动退避；UDP/PP/`auto`/QUIC/KCP 仍未实现 | ADR-0010、0017、0005、p0-usage |
+| 2026-12-22 | P5 第一步验证补齐与评审修复：新增 Compio 重启重连/优雅关闭 E2E 与 Tokio↔Compio 跨后端互通 E2E 并接入 CI；修复 limiter IPv4-mapped 归一化、服务端 `GoAway{scale_down}` 排空阻塞帧循环、Compio 中继 RST/writer 失败与接收窗口泄漏、客户端 `Open` 前预注册、控制退避稳定性与控制 `GoAway` 重连；仍缺 UDP/PP/`auto`/多公钥/QUIC/KCP | ADR-0010、0017、0005、p0-usage |
 
 ## 索引
 

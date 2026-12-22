@@ -22,7 +22,8 @@
 cargo build -p srcp-server -p srcp-client
 cargo test --workspace
 bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/QUIC 传输、UDP echo、出口/入口 PP、限额与重连
-bash tests/e2e_compio.sh   # Compio 后端 TCP echo（需先按「Compio 后端」一节构建；默认读 target-compio）
+bash tests/e2e_compio.sh   # Compio 后端 TCP echo、重启重连与 Ctrl+C 优雅关闭（需先按「Compio 后端」一节构建；默认读 target-compio）
+bash tests/e2e_compio_interop.sh  # 跨后端互通（两个二进制）：Tokio↔Compio 双向 echo，需先构建两种后端
 ```
 
 默认启用 Tokio 后端。Compio 后端目前实现 **TCP** 链路（P5 第一步），
@@ -58,7 +59,9 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
 - **安全限速（与 Tokio 共用的 `srcp-server::limiter`）**：服务端在认证前占用握手槽，
   全局 1024、单 IP 16 个并发半开；只对 MAC 验证后的 `Auth` 失败（`BadMac`）记账并单发
   `HandshakeError`，预认证失败不记账、不回应；数据连接首帧 `Attach` 非法/会话不存在/
-  凭证错误/会话已关闭均记账并回 `GoAway`；失败按 CIDR 前缀聚合（IPv4 /24、IPv6 /64），
+  凭证错误/会话已关闭均记账并回 `GoAway`；失败按 CIDR 前缀聚合（IPv4 /24、IPv6 /64；
+  `::ffff:a.b.c.d` 形式的 IPv4-mapped 地址先归一化为 IPv4 再聚合，不会让所有 mapped
+  地址挤进同一个 `::/64` 失败桶），
   令牌桶 10、约 6 s 恢复 1 个，耗尽后封禁 30 s，封禁期内新握手不进入认证；
 - 数据连接池只支持固定条数：固定值 `N` 与服务端
   `max_data_connections_per_client` 取较小值；`auto` 已被配置门禁拒绝，不再按 `pool.min`
@@ -69,17 +72,34 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
   `buffer_bytes` 本地准入、每条流 300 s 空闲超时、控制/数据连接 90 s 空闲判定；
 - 本地准入：服务端按客户端跨数据连接共享、客户端按会话跨数据连接共享，大小
   均取握手协商后的 `buffer_bytes`（与 Tokio 侧一致）；
+- 接收窗口回填：收到的 `Data` 从连接/流接收窗口扣除后，释放窗口信用绑定在入队租约的
+  析构上（写出成功、流被 RST、写入失败或队列丢弃都会回填并发送 `WindowUpdate`），
+  不会因慢目标/重置造成连接接收窗口泄漏；对端 `Close{RST}` 会立即取消中继 writer、
+  丢弃待写缓冲且不再回 RST；目标/访客写入失败会立即通知中继并重置该流；
+- 协议对齐：`Open` 到达即登记流状态并建事件通道，`OpenAck` 之前到达的 `Data` 会
+  正常入队缓冲（ADR-0013）；打开失败先回 `OpenAck{status}` 再回 `Close{RST,status}`；
 - **尚未实现**：UDP 转发、入口/出口 PROXY protocol（启动时拒绝相关配置）、`auto` 池扩缩
   （启动时拒绝）、QUIC/KCP 传输、多公钥轮换（启动时拒绝）；入口 PP 未实现意味着
   Compio 服务端只能直连，启用入口 PP 的配置会启动失败而不是被当作直连放行；
 - 优雅关闭：Compio 服务端收到 Ctrl+C 后停止接受新连接，并给每个活跃会话的数据连接
   发送 `GoAway{normal}`，有界排空 5 s 后退出；数据连接收到 `GoAway{scale_down}` 时
-  停止分配新流并在 30 s 内等待现有流排空（与 Tokio 对齐）；控制连接收到 `GoAway`
-  结束会话并按退避重连；
-- Compio 侧控制与数据连接退避为 1 s → 60 s 指数退避（±20% 抖动，稳定 10 s 重置，
-  `GoAway{scale_down}`/主动关闭不重试）；`tests/e2e_compio.sh` 冒烟覆盖顺序
-  64 KiB/1 MiB/4 MiB、并发流争用与半关闭；`cargo test` 补充了帧粘拆包/大帧、`Notify`、
-  握手限速/记账、配置门禁与关闭广播的单元/集成回归；E2E 未覆盖故障注入；
+  停止分配新流并在 30 s 内等待现有流排空（与 Tokio 对齐；排空等待不阻塞帧循环，
+  在途流的 `Close`/`Data`/`WindowUpdate` 仍会被处理，活跃流清零即释放）；
+- 控制连接收到 `GoAway` 视为会话结束并回到重连循环（两端客户端一致；不会当作正常退出
+  结束进程）；
+- Compio 侧控制与数据连接退避为 1 s → 60 s 指数退避（±20% 抖动）；控制连接退避仅在
+  「`Register` 成功后稳定存活 ≥ 10 s」时重置（数据连接槽同样按稳定 10 s 重置），
+  `GoAway{scale_down}`/主动关闭不重试；
+- 已知差异：Tokio 客户端的 `OpenAck` 前 `Data` 预注册缓冲尚未补齐（Compio 客户端已按
+  ADR-0013 对齐）；现有服务端均等到 `OpenAck` 后才读取访客/目标，因此当前自带组合不受影响，
+  接入其它符合协议的实现时需注意；
+- 验证：`tests/e2e_compio.sh` 覆盖顺序 64 KiB/1 MiB/4 MiB、并发流争用、半关闭、
+  服务端强杀后控制重连/重新注册/数据池重建，以及 `CTRL_BREAK`/`SIGINT` 优雅关闭
+  （日志出现 `收到 Ctrl+C`/`服务端已停止`、进程以 0 退出、重启后 echo 恢复）；
+  `tests/e2e_compio_interop.sh` 用两个进程验证 Tokio 服务端+Compio 客户端与
+  Compio 服务端+Tokio 客户端两个方向的 TCP 互通；`cargo test` 补充了帧粘拆包/大帧、
+  `Notify`、握手限速/记账接线、配置门禁、关闭广播、接收窗口回填与排空等回归；
+  E2E 未覆盖故障注入与丢包/弱网模拟；
 
 ## 2. 生成身份密钥与 token
 

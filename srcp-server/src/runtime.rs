@@ -51,6 +51,8 @@ const MAX_FRAME: u32 = 64 * 1024;
 /// 优雅关闭的有界排空窗口：停止接受新连接并通知客户端后，给在途工作与
 /// GoAway 帧一个有限时间，避免无限等待或立即硬切。
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+/// 收到客户端 `GoAway{scale_down}` 后允许在途流继续完成的最长时间。
+const DRAIN_AFTER_SCALE_DOWN: Duration = Duration::from_secs(30);
 
 /// 启动服务端运行时。
 pub fn run(config: Config) -> Result<()> {
@@ -1618,10 +1620,15 @@ async fn data_loop(
     let mut ping = interval(CONTROL_PING);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = Instant::now();
+    // `GoAway{scale_down}` 的排空截止时间：不能在帧分支里阻塞等待，否则
+    // 帧循环停止读取，在途流的 Close/Data/WindowUpdate 永远无法被处理，
+    // 排空必然拖满 30 s 后把在途流一并掐断（与 Compio 侧修复保持一致）。
+    let mut drain_deadline: Option<Instant> = None;
 
     loop {
         tokio::select! {
             _ = connection.notify.notified() => return Ok(()),
+            _ = drain_until(connection, drain_deadline) => return Ok(()),
             _ = ping.tick() => {
                 if last_rx.elapsed() > CONTROL_IDLE {
                     return Err(Error::Malformed("数据连接空闲超时"));
@@ -1758,18 +1765,11 @@ async fn data_loop(
                         let goaway = srcp_core::session::GoAway::decode(frame.payload())?;
                         if goaway.code == GoAwayCode::ScaleDown {
                             connection.draining.store(true, Ordering::Relaxed);
-                            let deadline = Instant::now() + Duration::from_secs(30);
-                            while connection.active_streams() > 0 {
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    break;
-                                }
-                                let _ = timeout(
-                                    remaining.min(Duration::from_secs(1)),
-                                    connection.stream_notify.notified(),
-                                )
-                                .await;
+                            if connection.active_streams() == 0 {
+                                return Ok(());
                             }
+                            drain_deadline = Some(Instant::now() + DRAIN_AFTER_SCALE_DOWN);
+                            continue;
                         }
                         return Ok(());
                     }
@@ -1786,6 +1786,26 @@ async fn data_loop(
                 }
             }
         }
+    }
+}
+
+/// `GoAway{scale_down}` 后的排空等待：活跃流全部结束即返回，最迟等到
+/// `deadline`（30 s）。`None` 时永久挂起，让循环继续正常收发帧。
+async fn drain_until(connection: &DataConnection, deadline: Option<Instant>) {
+    let Some(deadline) = deadline else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if connection.active_streams() == 0 {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        // 轮询：避免漏掉「检查之后、等待之前」的移除通知（最多延迟 50 ms 退出）。
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
     }
 }
 
@@ -3476,5 +3496,55 @@ mod tests {
             }
             Outbound::Shutdown => panic!("优雅关闭应发 GoAway 帧而非 Shutdown"),
         }
+    }
+
+    /// 回归：`GoAway{scale_down}` 排空不能阻塞帧循环；已有流在被移除后
+    /// 排空应立即结束（而不是拖到 30 s 截止时间）。
+    #[tokio::test]
+    async fn scale_down_drain_waits_for_streams_without_blocking_frame_loop() {
+        let HandshakeFixture { app, .. } = handshake_app();
+        let (tx, _rx) = mpsc::channel(4);
+        let connection = Arc::new(DataConnection {
+            id: 1,
+            tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            next_stream: AtomicU32::new(0),
+            streams: Mutex::new(HashMap::new()),
+            max_frame: 16 * 1024,
+            stream_window: 256 * 1024,
+            connection_send: Mutex::new(8 * 1024 * 1024),
+            connection_max: MAX_CONNECTION_WINDOW,
+            window_notify: Notify::new(),
+            stream_notify: Notify::new(),
+            draining: AtomicBool::new(false),
+            recv_connection: Mutex::new(8 * 1024 * 1024),
+            connection_recv_initial: 8 * 1024 * 1024,
+            stream_recv_initial: 256 * 1024,
+            admission: Arc::new(Admission::new(32 * 1024 * 1024)),
+            admission_notify: Arc::new(Notify::new()),
+            reassembly_budget: Arc::new(srcp_core::udp::ReassemblyBudget::new(
+                srcp_core::udp::MAX_REASSEMBLY_BYTES,
+            )),
+            reassembly_dropped: AtomicU64::new(0),
+        });
+        let (stream_tx, _stream_rx) = mpsc::channel(4);
+        let stream_id = connection
+            .allocate(stream_tx, Proto::Tcp)
+            .expect("分配 stream_id");
+        let _ = app;
+
+        let drain = tokio::spawn({
+            let connection = connection.clone();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            async move { drain_until(&connection, Some(deadline)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!drain.is_finished(), "仍有活跃流时不应结束排空");
+        connection.remove_stream(stream_id);
+        tokio::time::timeout(Duration::from_millis(500), drain)
+            .await
+            .expect("活跃流清零后应立即完成排空")
+            .expect("排空任务不应被取消");
     }
 }

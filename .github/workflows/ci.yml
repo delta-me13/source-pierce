@@ -38,6 +38,11 @@ jobs:
       - run: cargo test -p srcp-transport -p srcp-server -p srcp-client --no-default-features --features compio-backend
       - run: cargo build -p srcp-server -p srcp-client --no-default-features --features compio-backend
       - run: bash tests/e2e_compio.sh
+      # 跨后端互通：在同一 job 内另建 Tokio 二进制到 target/，供 interop 脚本读取。
+      - run: cargo build -p srcp-server -p srcp-client
+        env:
+          CARGO_TARGET_DIR: target
+      - run: bash tests/e2e_compio_interop.sh
 
   e2e:
     runs-on: ubuntu-latest

@@ -45,9 +45,20 @@ pub(crate) struct FailureState {
     blocked_until: Option<Instant>,
 }
 
-/// 把 IP 归约到失败聚合前缀的网络地址：IPv4 取 /24、IPv6 取 /64。
-pub(crate) fn failure_prefix(ip: IpAddr) -> IpAddr {
+/// 归一化 IPv4-mapped IPv6（`::ffff:a.b.c.d`）为 IPv4：双栈监听下 IPv4 对端
+/// 可能以 mapped 形式出现，不归一会让所有 mapped 地址共享 `::/64` 前缀，
+/// 单个网段的失败会封禁全部 IPv4 客户端，且与同地址的纯 IPv4 计数分裂。
+pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// 把 IP 归约到失败聚合前缀的网络地址：先归一化 mapped 地址，IPv4 取 /24、
+/// IPv6 取 /64。
+pub(crate) fn failure_prefix(ip: IpAddr) -> IpAddr {
+    match normalize_ip(ip) {
         IpAddr::V4(v4) => {
             let mask = u32::MAX << (32 - FAILURE_PREFIX_V4_BITS);
             IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask))
@@ -99,6 +110,8 @@ impl Limiter {
         ip: IpAddr,
         kcp: bool,
     ) -> Option<HandshakePermit> {
+        // 先归一化：同一主机的纯 IPv4 与 `::ffff:a.b.c.d` 共用每 IP 配额与失败桶。
+        let ip = normalize_ip(ip);
         if self.is_blocked(ip) {
             return None;
         }
@@ -332,5 +345,41 @@ mod tests {
         assert!(limiter.begin_handshake(fresh, false).is_none());
         drop(permits.pop());
         assert!(limiter.begin_handshake(fresh, false).is_some());
+    }
+
+    /// 回归：IPv4-mapped IPv6 必须按内嵌 IPv4 归一化后再聚合前缀与计数，
+    /// 不能所有 mapped 地址共享 `::/64` 一个失败桶。
+    #[test]
+    fn ipv4_mapped_addresses_normalize_to_ipv4_buckets() {
+        let mapped: IpAddr = "::ffff:203.0.113.5".parse().expect("mapped IP");
+        let embedded: IpAddr = "203.0.113.5".parse().expect("IPv4");
+        assert_eq!(normalize_ip(mapped), embedded);
+        assert_eq!(failure_prefix(mapped), failure_prefix(embedded));
+        assert_eq!(
+            failure_prefix(mapped),
+            "203.0.113.0".parse::<IpAddr>().expect("网段")
+        );
+
+        let limiter = Arc::new(Limiter::new());
+        for _ in 0..=(FAILURE_BURST as usize) {
+            limiter.record_failure(mapped);
+        }
+        assert!(limiter.is_blocked(embedded));
+        assert!(limiter.is_blocked(mapped));
+        let other_net: IpAddr = "198.51.100.5".parse().expect("其它网段");
+        assert!(!limiter.is_blocked(other_net));
+        let other_mapped: IpAddr = "::ffff:198.51.100.5".parse().expect("其它 mapped");
+        assert!(!limiter.is_blocked(other_mapped));
+
+        // 每 IP 半开配额也按归一化后的地址共用。
+        let fresh_mapped: IpAddr = "::ffff:192.0.2.9".parse().expect("mapped");
+        let fresh_v4: IpAddr = "192.0.2.9".parse().expect("IPv4");
+        let mut permits = Vec::new();
+        for _ in 0..MAX_PENDING_PER_IP {
+            permits.push(limiter.begin_handshake(fresh_mapped, false).expect("槽位"));
+        }
+        assert!(limiter.begin_handshake(fresh_v4, false).is_none());
+        drop(permits);
+        assert!(limiter.begin_handshake(fresh_v4, false).is_some());
     }
 }

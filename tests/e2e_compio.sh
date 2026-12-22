@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compio 后端 E2E：TCP 控制注册 + 数据连接 Attach + TCP echo 全链路。
-# 覆盖顺序传输、并发流（连接窗口争用，验证 pending 重试）与 4 MiB 大块。
+# 覆盖顺序传输、并发流（连接窗口争用，验证 pending 重试）、4 MiB 大块，
+# 以及服务端被杀后控制连接重连、重新注册与数据连接池重建。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,6 +48,7 @@ fi
 SERVER_PID=""
 CLIENT_PID=""
 TARGET_PID=""
+GRACE_SERVER_PID=""
 
 stop_pid() {
     local pid="$1"
@@ -59,6 +61,7 @@ stop_pid() {
 
 cleanup() {
     stop_pid "$CLIENT_PID"
+    stop_pid "$GRACE_SERVER_PID"
     stop_pid "$SERVER_PID"
     stop_pid "$TARGET_PID"
     if [ -z "${KEEP:-}" ]; then
@@ -95,6 +98,55 @@ wait_log() {
     echo "日志 $file 未出现 $count 次：$text" >&2
     tail -50 "$file" >&2 || true
     return 1
+}
+
+# 向服务端发送优雅关闭信号，并等待进程自行退出。
+# Windows：给进程发送 CTRL_BREAK_EVENT（ctrlc crate 同时处理 CTRL_C/CTRL_BREAK）；
+# 需要 CREATE_NEW_PROCESS_GROUP，由下面的 Python 辅助脚本负责启动。
+# 其它平台：kill -INT。
+stop_gracefully() {
+    local pid="$1" timeout_seconds="${2:-20}"
+    "$PYTHON" - "$pid" "$timeout_seconds" <<'PY'
+import os, signal, sys, time
+pid = int(sys.argv[1]); limit = float(sys.argv[2]); deadline = time.time() + limit
+if os.name == 'nt':
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.restype = ctypes.c_void_p
+    handle = k32.OpenProcess(0x0400 | 0x0001, False, pid)
+    if not handle:
+        raise SystemExit(f'OpenProcess({pid}) failed')
+    try:
+        if not k32.GenerateConsoleCtrlEvent(1, pid):
+            raise SystemExit(f'GenerateConsoleCtrlEvent({pid}) failed')
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(handle))
+else:
+    os.kill(pid, signal.SIGINT)
+while time.time() < deadline:
+    if os.name == 'nt':
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = ctypes.c_void_p
+        handle = k32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            # 进程对象已释放（无残留句柄）说明它已经退出。
+            raise SystemExit(0)
+        if handle:
+            code = ctypes.c_ulong()
+            k32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+            k32.CloseHandle(ctypes.c_void_p(handle))
+            if code.value != 259:
+                raise SystemExit(0)
+        time.sleep(0.1)
+    else:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            raise SystemExit(0)
+        time.sleep(0.1)
+raise SystemExit(f'process {pid} did not exit within {limit}s')
+PY
 }
 
 if [ ! -x "$SERVER_BIN" ] || [ ! -x "$CLIENT_BIN" ]; then
@@ -246,7 +298,7 @@ wait_port "$ECHO_TUNNEL_PORT"
 "$CLIENT_BIN" --config "$TMP_NATIVE/client.toml" >"$TMP/client.log" 2>&1 &
 CLIENT_PID=$!
 wait_log "$TMP/client.log" "注册完成"
-wait_log "$TMP/client.log" "数据连接 conn="
+wait_log "$TMP/client.log" "数据连接 conn="    # 注意：已关闭的行也匹配，只用于等待就绪
 
 echo "== Compio TCP echo：顺序 64 KiB x5、1 MiB x2、4 MiB x1 =="
 for _ in $(seq 1 5); do
@@ -261,5 +313,75 @@ echo "== Compio TCP echo：并发流（连接窗口 256 KiB 争用，走 pending
 "$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 1048576 2
 "$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 4194304 4
 "$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 1048576 8
+
+echo "== 重启服务端（强杀）：客户端应检测断线、按退避重连并重新注册、重建数据池 =="
+stop_pid "$SERVER_PID"
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+# 让客户端至少经历一次连接失败，验证的是「退避后重连」而不是恰好无缝重连。
+sleep 2
+"$SERVER_BIN" --config "$TMP_NATIVE/server.toml" >"$TMP/server2.log" 2>&1 &
+SERVER_PID=$!
+wait_port "$CONTROL_PORT"
+wait_port "$ECHO_TUNNEL_PORT"
+wait_log "$TMP/client.log" "控制会话结束" 1
+wait_log "$TMP/client.log" "注册完成" 2
+wait_log "$TMP/client.log" "已建立" 2
+wait_log "$TMP/server2.log" "数据连接已绑定" 1
+
+echo "== 重连后 Compio TCP echo =="
+"$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 65536 1
+"$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 1048576 2
+"$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 4194304 2
+
+echo "== 优雅关闭：Ctrl+C 后发送 GoAway{normal}、5 s 有界排空、进程以 0 退出，并重启重连 =="
+stop_pid "$SERVER_PID"
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+# 在独立进程组中启动，便于向它发送 CTRL_BREAK_EVENT（优雅关闭信号）。
+"$PYTHON" - "$(native_path "$SERVER_BIN")" "$TMP_NATIVE/server.toml" "$TMP_NATIVE/server-grace.log" "$TMP_NATIVE/server-grace.pid" <<'PY' &
+import signal, subprocess, sys
+if sys.platform == 'win32':
+    # 启动器与子进程同属新进程组；忽略 CTRL_BREAK，让服务端独占处理优雅关闭。
+    signal.signal(signal.SIGBREAK, lambda *_: None)
+log = open(sys.argv[3], 'wb')
+flags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == 'win32' else 0
+child = subprocess.Popen([sys.argv[1], '--config', sys.argv[2]], stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
+with open(sys.argv[4], 'w', encoding='ascii') as pid_file:
+    pid_file.write(str(child.pid))
+raise SystemExit(child.wait())
+PY
+GRACE_SERVER_PID=$!
+for _ in $(seq 1 100); do
+    [ -s "$TMP/server-grace.pid" ] && break
+    sleep 0.1
+done
+if [ ! -s "$TMP/server-grace.pid" ]; then
+    echo "优雅关闭测试：启动器未写出服务端 PID" >&2
+    exit 1
+fi
+GRACE_SERVER_PID="$(cat "$TMP/server-grace.pid")"
+wait_port "$CONTROL_PORT"
+wait_port "$ECHO_TUNNEL_PORT"
+wait_log "$TMP/client.log" "已建立" 3
+wait_log "$TMP/server-grace.log" "Compio 服务端已启动" 1
+"$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 65536 1
+
+stop_gracefully "$GRACE_SERVER_PID" 20
+GRACE_SERVER_PID=""
+wait_log "$TMP/server-grace.log" "收到 Ctrl+C" 1
+wait_log "$TMP/server-grace.log" "服务端已停止" 1
+wait_log "$TMP/client.log" "控制会话结束" 2
+
+echo "== 优雅关闭后重启并验证 echo =="
+"$SERVER_BIN" --config "$TMP_NATIVE/server.toml" >"$TMP/server3.log" 2>&1 &
+SERVER_PID=$!
+wait_port "$CONTROL_PORT"
+wait_port "$ECHO_TUNNEL_PORT"
+wait_log "$TMP/client.log" "注册完成" 3
+wait_log "$TMP/client.log" "已建立" 4
+wait_log "$TMP/server3.log" "数据连接已绑定" 1
+"$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 65536 1
+"$PYTHON" "$TMP_NATIVE/echo_check.py" "$ECHO_TUNNEL_PORT" 1048576 1
 
 echo "COMPIO E2E ok"
