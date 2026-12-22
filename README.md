@@ -11,11 +11,11 @@
 > UDP mux，客户端控制/数据连接共用一个 socket、按 conv 复用，池上限 16；新会话
 > 默认先过无状态 cookie 可达性预认证（[ADR-0021](docs/adr/0021-kcp-stateless-cookie.md)，
 > `[server.kcp] cookie=false` 可关闭）。
-> Compio 后端（P5 第一步）当前只实现 **TCP**：控制连接握手/注册/心跳、固定 `N`
-> 数据连接池与 TCP 隧道双向转发（握手、帧编解码与流控原语复用 `srcp-core`），
-> 已接入与 Tokio 共用的握手/`Attach` 失败限速、服务端 Ctrl+C 优雅关闭与
-> `GoAway{scale_down}` 排空；UDP、入口/出口 PP、`auto` 扩缩、QUIC/KCP 尚未实现，
-> 其中入口/出口 PP、`auto`、多公钥等配置在 Compio 启动时显式拒绝（fail-closed）。
+> Compio 后端（P5 第一步）当前实现 **TCP**：控制连接握手/注册/心跳、固定 `N` 或
+> `auto` 数据连接池、TCP 隧道双向转发（握手、帧编解码与流控原语复用 `srcp-core`），
+> 已接入与 Tokio 共用的握手/`Attach` 失败限速、入口/出口 PROXY protocol v1/v2、
+> TCP 多公钥轮换回退、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空；
+> UDP 转发与 QUIC/KCP 尚未实现（非 TCP 传输在启动时显式拒绝；服务端 UDP 隧道跳过并提示）。
 > 使用说明见 [P4 使用说明](docs/p0-usage.md)，路线见
 > [ADR-0010](docs/adr/0010-roadmap.md)，KCP 决策见
 > [ADR-0020](docs/adr/0020-kcp-tokio-mux.md)。
@@ -63,14 +63,14 @@ CARGO_TARGET_DIR=target-compio cargo build -p srcp-server -p srcp-client \
   --no-default-features --features compio-backend
 ```
 
-Compio 二进制当前支持 TCP（控制连接握手/注册/心跳 + 固定 `N` 数据连接池 + TCP 隧道双向转发 + 握手/`Attach` 失败限速 + Ctrl+C 优雅关闭/`GoAway{scale_down}` 排空）。
+Compio 二进制当前支持 TCP 全链路：控制连接握手/注册/心跳、固定 `N` 或 `auto` 数据连接池（与 Tokio 同策略扩缩）、TCP 隧道双向转发、握手/`Attach` 失败限速、入口/出口 PROXY protocol v1/v2（含 `trusted_proxies` 与独立 `proxy_protocol_port`）、TCP 多公钥轮换回退、Ctrl+C 优雅关闭/`GoAway{scale_down}` 排空。
 Linux 上 Compio 优先使用 io-uring，不可用时回退 polling；Windows 使用 IOCP。
-客户端 `transport` 须为 `tcp`；服务端只使用 `listen_tcp`（至少需要一个 TCP 控制地址），
-UDP 隧道会被跳过；数据连接池只支持固定 `N`（受服务端上限收敛）；入口/出口 PP、`auto`、
-多公钥等尚未实现的配置会在启动时显式报错。详见[使用说明](docs/p0-usage.md)的「Compio 后端」一节。
+客户端 `transport` 须为 `tcp`（QUIC/KCP 启动时拒绝）；服务端只使用 `listen_tcp`（至少需要一个 TCP 控制地址），
+UDP 隧道会被跳过；详见[使用说明](docs/p0-usage.md)的「Compio 后端」一节。
 独立冒烟：`bash tests/e2e_compio.sh`（顺序/并发/4 MiB/半关闭、服务端强杀后重连重建、
-Ctrl+C 优雅关闭后重启恢复）；跨后端互通：`bash tests/e2e_compio_interop.sh`
-（需同时具备两套二进制，覆盖 Tokio 服务端↔Compio 客户端与 Compio 服务端↔Tokio 客户端）。
+Ctrl+C 优雅关闭后重启恢复、入口/出口 PP v1/v2 与无头拒绝、`auto` 扩缩）；跨后端互通：`bash tests/e2e_compio_interop.sh`
+（需同时具备两套二进制，覆盖 Tokio 服务端↔Compio 客户端与 Compio 服务端↔Tokio 客户端）；
+多公钥轮换回退：`bash tests/e2e_compio_rotation.sh`（需同时具备两套二进制，覆盖 Compio/Tokio 与两个跨后端组合）。
 
 ### 后端是编译期的
 
@@ -119,4 +119,5 @@ CARGO_TARGET_DIR=target-compio cargo build -p srcp-server -p srcp-client \
   --no-default-features --features compio-backend
 bash tests/e2e_compio.sh         # Compio TCP echo（顺序 + 并发 + 4 MiB + 半关闭 + 重启重连 + 优雅关闭）
 bash tests/e2e_compio_interop.sh # Tokio↔Compio 两个方向跨后端互通（需先构建两套二进制）
+bash tests/e2e_compio_rotation.sh # TCP 多公钥轮换回退：Compio/Tokio 及两个跨后端组合（需两套二进制）
 ```

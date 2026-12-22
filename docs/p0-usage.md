@@ -1,6 +1,6 @@
-# P4 使用说明（Tokio + TCP/KCP/QUIC；Compio 第一步仅 TCP）
+# P4 使用说明（Tokio + TCP/KCP/QUIC；Compio 第一步 TCP 全链路）
 
-- 状态：P4 可用（2026-11-28）；P5 第一步已落地（2026-12-15，Compio + TCP）
+- 状态：P4 可用（2026-11-28）；P5 第一步已落地（2026-12-15，Compio + TCP）；2026-12-22 Compio TCP 能力补齐（入口/出口 PP、`auto` 扩缩、多公钥回退）
 - 范围：服务端身份签名、每客户端 token、临时 X25519、应用层 AEAD（TCP/KCP）、zstd、
   控制连接注册、`N/auto` 数据连接池、三层握手容量、TCP 出口 PROXY protocol、
   UDP 转发（分片/映射/队列/限额/空闲回收）、UDP 出口 PP v2、
@@ -8,10 +8,11 @@
   控制/数据连接重连退避、握手/Attach 失败限速、流空闲超时、
   **QUIC 传输（自签证书 + SPKI pin、ALPN `srcp/1`、一连接一双向流、池上限 16）**、
   **KCP 传输（`kcp 0.5.3` sans-IO + 自建 UDP mux、单 socket 多 conv、池上限 16）**
-- Compio 后端（P5 第一步）：TCP 控制握手/注册/心跳、固定 `N` 数据连接池、
-  TCP 隧道双向转发（三层流控与会话级共享本地准入）、握手/`Attach` 失败限速与
-  封禁、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空；UDP、入口/出口 PP、
-  `auto` 扩缩、QUIC/KCP 留待 P5/P6 后续（未实现的 PP/`auto`/多公钥等配置启动时拒绝）
+- Compio 后端（P5 第一步）：TCP 控制握手/注册/心跳、固定 `N` 或 `auto` 数据连接池、
+  TCP 隧道双向转发（三层流控与会话级共享本地准入）、握手/`Attach` 失败限速与封禁、
+  入口/出口 PROXY protocol v1/v2（`trusted_proxies`、独立 `proxy_protocol_port`）、
+  TCP 多公钥轮换回退、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空；
+  UDP、QUIC/KCP 留待 P5/P6 后续（非 TCP 传输启动时拒绝）
 - 未包含：控制面高可用、指标/管理面
 
 > 文件名沿用 `p0-usage.md` 以免旧链接失效；内容已按 P4 与 P5 第一步更新。
@@ -24,12 +25,13 @@ cargo test --workspace
 bash tests/e2e.sh          # 需要 Python 3；覆盖 TCP/QUIC 传输、UDP echo、出口/入口 PP、限额与重连
 bash tests/e2e_compio.sh   # Compio 后端 TCP echo、重启重连与 Ctrl+C 优雅关闭（需先按「Compio 后端」一节构建；默认读 target-compio）
 bash tests/e2e_compio_interop.sh  # 跨后端互通（两个二进制）：Tokio↔Compio 双向 echo，需先构建两种后端
+bash tests/e2e_compio_rotation.sh  # TCP 多公钥轮换回退：Compio/Tokio 及两个跨后端组合，需先构建两种后端
 ```
 
 默认启用 Tokio 后端。Compio 后端目前实现 **TCP** 链路（P5 第一步），
 构建与配置见下文「Compio 后端」。
 
-### Compio 后端（P5 第一步：仅 TCP）
+### Compio 后端（P5 第一步：TCP）
 
 ```bash
 CARGO_TARGET_DIR=target-compio cargo clippy -p srcp-transport -p srcp-server -p srcp-client \
@@ -38,7 +40,8 @@ CARGO_TARGET_DIR=target-compio cargo test -p srcp-transport -p srcp-server -p sr
   --no-default-features --features compio-backend
 CARGO_TARGET_DIR=target-compio cargo build -p srcp-server -p srcp-client \
   --no-default-features --features compio-backend
-bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默认 target-compio
+bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默认 target-compio（含 PP 与 auto 场景）
+bash tests/e2e_compio_rotation.sh  # TCP 多公钥轮换回退（需同时具备两套二进制）
 ```
 
 - 后端在编译期互斥：换后端 = 重新构建并换二进制，配置里没有 `backend` 字段；
@@ -50,16 +53,14 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
 - 服务端只监听 `listen_tcp`，**至少一个 identity 配置 `listen_tcp`**；仅配置
   `listen_kcp`/`listen_quic` 时启动报「没有可监听的 TCP 控制地址」；
   `proto = "udp"` 的隧道会被跳过并打印提示，不会绑定其 `remote_port`；
-- **配置门禁（fail-closed）**：Compio 二进制不再静默忽略下列未实现的安全/行为相关配置，
-  命中即启动报错并提示改用 Tokio 后端或关闭对应项：
-  - 服务端：`server.trusted_proxies` 非空、TCP 隧道的 `proxy_protocol = "v1"/"v2"`
-    或其 `proxy_protocol_port`（入口 PP 未实现）；
-  - 客户端：`transport = "quic"/"kcp"`、任一隧道 `proxy_protocol = "v1"/"v2"`（出口 PP
-    未实现）、`data_connections = "auto"`（扩缩未实现）、`server_public_key` 配置多把
-    公钥（轮换未实现）；
+- **配置门禁（fail-closed）**：Compio 后端只对仍未实现的能力在启动前拒绝：
+  - 客户端 `transport = "quic"/"kcp"` 启动报错并提示改用 Tokio 后端（Compio 仅实现 TCP）；
   - 服务端 `proto = "udp"` 的隧道与 `listen_kcp`/`listen_quic`、以及 `[server.kcp]`、
-    `[client.kcp]` 参数仍按原行为忽略：UDP 隧道在启动时跳过并打印提示，不绑定端口；
-    这些属于显式跳过或未使用传输的配置，不是入口/出口 PP 那样的安全语义降级；
+    `[client.kcp]` 参数按原行为忽略：UDP 隧道在启动时跳过并打印提示，不绑定端口；
+    这些属于显式跳过或未使用传输的配置；
+  - 入口/出口 PROXY protocol、`data_connections = "auto"`、TCP 多公钥回退均已实现，
+    配置加载阶段的校验（PP 端口冲突、启用入口 PP 必须配置非空 `trusted_proxies`、
+    池参数、公钥去重等）对 Tokio 与 Compio 两种构建一致；
 - **安全限速（与 Tokio 共用的 `srcp-server::limiter`）**：服务端在认证前占用握手槽，
   全局 1024、单 IP 16 个并发半开；只对 MAC 验证后的 `Auth` 失败（`BadMac`）记账并单发
   `HandshakeError`，预认证失败不记账、不回应；数据连接首帧 `Attach` 非法/会话不存在/
@@ -67,9 +68,11 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
   `::ffff:a.b.c.d` 形式的 IPv4-mapped 地址先归一化为 IPv4 再聚合，不会让所有 mapped
   地址挤进同一个 `::/64` 失败桶），
   令牌桶 10、约 6 s 恢复 1 个，耗尽后封禁 30 s，封禁期内新握手不进入认证；
-- 数据连接池只支持固定条数：固定值 `N` 与服务端
-  `max_data_connections_per_client` 取较小值；`auto` 已被配置门禁拒绝，不再按 `pool.min`
-  静默降级；
+- 数据连接池：固定值 `N` 与 `auto` 均支持；初始条数（固定值或 `auto` 的 `pool.min`）与
+  服务端 `max_data_connections_per_client` 取较小值；`auto` 采用与 Tokio 相同的扩缩策略：
+  单连接峰值活跃流 ≥ `scale_up_streams` 或待发送字节 ≥ `scale_up_queue_bytes` 时扩容，
+  低负载候选连接在持续空闲 `scale_down_idle` 后发送 `GoAway{scale_down}` 缩容，
+  检查/冷却周期为 `scale_cooldown`；固定 `N` 不扩缩；
 - 已实现：TCP 控制连接握手/注册/`Ping`/`Pong`（收到 `GoAway` 时结束该会话）、
   控制连接断线后退避重连、每条数据连接独立握手与 `Attach`、服务端按活跃流最少
   + 轮询分配、`Open`/`OpenAck`/`Data`/`WindowUpdate`/`Close`、流/连接窗口与
@@ -82,9 +85,21 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
   丢弃待写缓冲且不再回 RST；目标/访客写入失败会立即通知中继并重置该流；
 - 协议对齐：`Open` 到达即登记流状态并建事件通道，`OpenAck` 之前到达的 `Data` 会
   正常入队缓冲（ADR-0013）；打开失败先回 `OpenAck{status}` 再回 `Close{RST,status}`；
-- **尚未实现**：UDP 转发、入口/出口 PROXY protocol（启动时拒绝相关配置）、`auto` 池扩缩
-  （启动时拒绝）、QUIC/KCP 传输、多公钥轮换（启动时拒绝）；入口 PP 未实现意味着
-  Compio 服务端只能直连，启用入口 PP 的配置会启动失败而不是被当作直连放行；
+- 入口 PROXY protocol：TCP v1/v2，`trusted_proxies` 强制（来源不在其中直接拒绝且不读取
+  任何头字节）；`proxy_protocol_port` 为独立 PP 端口时 `remote_port` 仍是直连端口，
+  未配置时 `remote_port` 本身要求 PP；解析失败/超时/非 Stream 协议断开连接；解析出的
+  source/destination 写入 `Open.src_addr`/`Open.dst_addr`（与 Tokio 一致）；
+- 出口 PROXY protocol：客户端按隧道 `proxy_protocol = "v1"/"v2"`，连上目标后、`OpenAck`
+  之前写出 PP 头；地址先归一化 IPv4-mapped，目的 IP 未指定按源地址族补全，族不一致回
+  `ProtocolError`；构造失败或写出失败回 `OpenAck{status}` + `Close{RST,status}`；
+- 多公钥 TCP 轮换回退：客户端 `server_public_key` 可配置数组，TCP 按顺序尝试，当前公钥
+  不被服务端接受（预认证阶段静默断开）时回退到下一把并重连；控制连接与每条数据连接
+  独立按序尝试（每次新握手都从第一把开始，不回写配置）；仅对预认证阶段被拒绝/对端关闭类失败回退，
+  服务端明确回 `HandshakeError`（如 `BadMac`、版本或套件不匹配）时直接报错、不换钥匙重试；
+  Tokio TCP 与 Compio TCP 行为一致；QUIC 的
+  其余公钥仍只作为证书 pin（第一把用于 `Hello.key_id`/SNI）；
+- **尚未实现**：UDP 转发、QUIC/KCP 传输；服务端 `proto = "udp"` 的隧道会被跳过并提示，
+  客户端 `transport = "quic"/"kcp"` 启动报错；
 - 优雅关闭：Compio 服务端收到 Ctrl+C 后停止接受新连接，并给每个活跃会话的数据连接
   发送 `GoAway{normal}`，有界排空 5 s 后退出；数据连接收到 `GoAway{scale_down}` 时
   停止分配新流并在 30 s 内等待现有流排空（与 Tokio 对齐；排空等待不阻塞帧循环，
@@ -98,12 +113,17 @@ bash tests/e2e_compio.sh    # 需先构建上面的二进制；目标目录默�
   ADR-0013 对齐）；现有服务端均等到 `OpenAck` 后才读取访客/目标，因此当前自带组合不受影响，
   接入其它符合协议的实现时需注意；
 - 验证：`tests/e2e_compio.sh` 覆盖顺序 64 KiB/1 MiB/4 MiB、并发流争用、半关闭、
-  服务端强杀后控制重连/重新注册/数据池重建，以及 `CTRL_BREAK`/`SIGINT` 优雅关闭
-  （日志出现 `收到 Ctrl+C`/`服务端已停止`、进程以 0 退出、重启后 echo 恢复）；
+  服务端强杀后控制重连/重新注册/数据池重建、`CTRL_BREAK`/`SIGINT` 优雅关闭
+  （日志出现 `收到 Ctrl+C`/`服务端已停止`、进程以 0 退出、重启后 echo 恢复）；入口 PP
+  v2 独立端口 / v2 占用主端口 / v1 独立端口与直连端口，客户端出口 PP 在目标侧解析出
+  的源/目的地址与入口 PP 声称值逐字节核对（PP 目标回显地址行后再 echo），以及无头连接
+  被拒绝；`auto` 池由活跃流触发扩容、空闲缩容并验证缩容后继续转发；
   `tests/e2e_compio_interop.sh` 用两个进程验证 Tokio 服务端+Compio 客户端与
-  Compio 服务端+Tokio 客户端两个方向的 TCP 互通；`cargo test` 补充了帧粘拆包/大帧、
-  `Notify`、握手限速/记账接线、配置门禁、关闭广播、接收窗口回填与排空等回归；
-  E2E 未覆盖故障注入与丢包/弱网模拟；
+  Compio 服务端+Tokio 客户端两个方向的 TCP 互通；`tests/e2e_compio_rotation.sh`
+  验证客户端 `[k1, k2]` 在仅 k2 服务端上回退（控制连接与数据连接各一次）、服务端切回
+  仅 k1 后重连不再回退（Compio/Tokio 及两个跨后端组合）；`cargo test` 补充了帧粘拆包/
+  大帧、`Notify`、握手限速/记账接线、配置门禁、关闭广播、接收窗口回填、排空、入口 PP
+  解析与客户端归一化/池状态/待发送字节统计等回归；E2E 未覆盖故障注入与丢包/弱网模拟；
 
 ## 2. 生成身份密钥与 token
 
@@ -207,7 +227,8 @@ cookie_ttl_secs = 30               # cookie 有效期（秒），1..=600（不�
 server = "203.0.113.10:7000"
 transport = "quic"                # tcp（默认）| kcp | quic
 server_public_key = "keys/server-k1.pub"
-# 轮换时可写数组；第一把用于 Hello.key_id，其余只用于证书 pin
+# 轮换时可写数组：TCP 按顺序尝试（当前公钥不被接受时回退到下一把）；
+# QUIC 第一把用于 Hello.key_id 与默认 SNI，其余只用于证书 pin
 # server_public_key = ["keys/server-k1.pub", "keys/server-k2.pub"]
 # server_name = "203.0.113.10"     # 可选；默认 <key_id_hex>.srcp
 # insecure = false                 # 仅开发：跳过 QUIC pin 与有效期校验
@@ -432,10 +453,10 @@ curl -v http://203.0.113.10:2222/
 - 控制连接重连会重建数据连接池；数据连接槽也会独立退避重连，但 **v1 不恢复已建流**，
   失败的连接上的访客流会断开；
 - 没有指标/管理面；日志为 stderr 文本，已带 `conn_id`/`stream_id`；
-- **Compio 后端目前仅支持 TCP（P5 第一步）**：控制连接 / 固定 `N` 数据连接池 /
-  TCP 隧道双向转发、握手/`Attach` 失败限速、服务端 Ctrl+C 优雅关闭与
-  `GoAway{scale_down}` 排空已对齐；其余能力（UDP、入口/出口 PP、`auto` 扩缩、
-  QUIC/KCP）留待 P5/P6 后续，相关未实现配置在启动时 fail-closed。
+- **Compio 后端目前仅支持 TCP（P5 第一步）**：控制连接、固定 `N`/`auto` 数据连接池、
+  TCP 隧道双向转发、握手/`Attach` 失败限速、入口/出口 PROXY protocol v1/v2、
+  TCP 多公钥轮换回退、服务端 Ctrl+C 优雅关闭与 `GoAway{scale_down}` 排空已对齐；
+  UDP、QUIC/KCP 留待 P5/P6 后续（非 TCP 传输在客户端启动时 fail-closed）。
 
 ## 8. 安全注意
 
@@ -446,6 +467,7 @@ curl -v http://203.0.113.10:2222/
   但 token 泄露可冒充客户端、私钥泄露可冒充服务端，需轮换/吊销；
 - QUIC 的认证不依赖证书链，只依赖客户端配置的 SPKI pin + 应用层 `sig_s`；
   轮换 identity 私钥时，必须先给所有客户端分发新 `server_public_key`，再切服务端；
+  TCP 客户端可先配置 `[old, new]`，服务端切到 new 后客户端按顺序回退、无需重启；
   pin 配错会直接握手失败，`insecure` 只用于开发且会打印警告；
 - `HandshakeError` 不签名、不加密，仅用于诊断；客户端不得据此做安全判断或自动降级；
 - 入口 PP 只应在可信反代/LB 之后开启；`trusted_proxies` 为空会启动失败，

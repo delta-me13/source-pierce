@@ -9,13 +9,14 @@
 //!
 //! 已与 Tokio 共用运行时无关的握手限速器（[`crate::limiter`]）：半开握手槽、
 //! 按 CIDR 聚合的失败封禁；数据连接首帧 `Attach` 失败同样记账。
-//! 未实现的入口/出口 PROXY protocol 等安全配置在启动前 fail-closed（见 [runtime.rs]）。
+//! 入口 PROXY protocol v1/v2（`trusted_proxies` 强制、可独立 `proxy_protocol_port`）
+//! 已与 Tokio 对齐；解析出的源/目的地址进入 `Open.src_addr`/`Open.dst_addr`。
 //!
 //! 服务端 `GoAway{scale_down}` 排空与 Ctrl+C 优雅关闭（停止监听并广播
 //! `GoAway{normal}`，有界排空 5 s）已与 Tokio 行为对齐。
 //!
-//! 第一步暂未接入（留待 P5 后续批次，Tokio 后端 [runtime.rs](runtime.rs) 均已实现）：
-//! UDP 转发、入口/出口 PROXY protocol、QUIC/KCP。
+//! 暂未接入（留待 P5 后续批次，Tokio 后端 [runtime.rs](runtime.rs) 均已实现）：
+//! UDP 转发、QUIC/KCP；未实现的 UDP 隧道仍显式跳过并提示。
 //! 本文件与 Tokio 实现保持同构，便于逐项对齐。
 //!
 //! 与 Tokio 版的实现差异（Compio 约束所致）：
@@ -43,7 +44,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use compio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use compio::runtime::Runtime;
 use compio::time;
 use futures_channel::mpsc;
@@ -97,6 +98,7 @@ async fn serve(config: Config) -> Result<()> {
     let app = Arc::new(App::new(config));
 
     // ADR-0014：公网隧道端口在启动时预绑定，失败即启动失败。
+    // 入口 PP 可以占用 remote_port 本身，或额外绑定一个 proxy_protocol_port。
     let mut tunnel_listeners = Vec::new();
     for tunnel in &app.config.tunnels {
         if tunnel.proto != Proto::Tcp {
@@ -107,10 +109,29 @@ async fn serve(config: Config) -> Result<()> {
             continue;
         }
         let tunnel = Arc::new(tunnel.clone());
+        let primary_pp = tunnel.proxy_protocol.is_enabled() && tunnel.proxy_protocol_port.is_none();
         let listener = Listener::bind((tunnel.bind, tunnel.remote_port))
             .await
             .with_context(|| format!("绑定隧道端口 {}:{} 失败", tunnel.bind, tunnel.remote_port))?;
-        tunnel_listeners.push((tunnel, listener));
+        println!(
+            "隧道 {}/{} tcp:{} ({}) (client_id={})",
+            tunnel.user,
+            tunnel.name,
+            tunnel.remote_port,
+            if primary_pp { "pp" } else { "direct" },
+            tunnel.client_id
+        );
+        tunnel_listeners.push((tunnel.clone(), listener, primary_pp));
+        if let Some(port) = tunnel.proxy_protocol_port {
+            let listener = Listener::bind((tunnel.bind, port))
+                .await
+                .with_context(|| format!("绑定隧道 PP 端口 {}:{} 失败", tunnel.bind, port))?;
+            println!(
+                "隧道 {}/{} tcp:{port} (pp) (client_id={})",
+                tunnel.user, tunnel.name, tunnel.client_id
+            );
+            tunnel_listeners.push((tunnel, listener, true));
+        }
     }
 
     // 同一地址的多个 identity 合并到一个监听器：按 Hello.key_id 选身份。
@@ -142,10 +163,10 @@ async fn serve(config: Config) -> Result<()> {
         control_listeners.push((listener, identities));
     }
 
-    for (tunnel, listener) in tunnel_listeners {
+    for (tunnel, listener, ingress_pp) in tunnel_listeners {
         let app = app.clone();
         spawn_connection(async move {
-            run_tunnel_listener(app, tunnel, listener).await;
+            run_tunnel_listener(app, tunnel, listener, ingress_pp).await;
         })
         .detach();
     }
@@ -712,7 +733,12 @@ async fn run_control_listener(app: Arc<App>, listener: Listener, allowed: Arc<Ha
     }
 }
 
-async fn run_tunnel_listener(app: Arc<App>, tunnel: Arc<Tunnel>, listener: Listener) {
+async fn run_tunnel_listener(
+    app: Arc<App>,
+    tunnel: Arc<Tunnel>,
+    listener: Listener,
+    ingress_pp: bool,
+) {
     let local = listener.local_addr().ok();
     loop {
         if app.stopping.load(Ordering::SeqCst) {
@@ -729,21 +755,62 @@ async fn run_tunnel_listener(app: Arc<App>, tunnel: Arc<Tunnel>, listener: Liste
             }
         };
         match accepted {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
                 let Some(session) = app.session_for_client(&tunnel.client_id) else {
                     drop(stream);
                     continue;
                 };
                 let app = app.clone();
                 let tunnel = tunnel.clone();
-                spawn_connection(async move {
-                    if let Err(error) =
-                        handle_visitor(app, session, tunnel, stream, peer, local).await
-                    {
-                        eprintln!("访客 {peer} 结束：{error:#}");
-                    }
-                })
-                .detach();
+                if ingress_pp {
+                    // 入口 PP：只有 trusted_proxies 中的来源才解析；头非法、
+                    // 超时或非 Stream 协议直接断开，不进入隧道。解析出的
+                    // source/destination 写入 Open，供客户端生成出口 PP。
+                    let trusted = app.config.trusted_proxies.clone();
+                    spawn_connection(async move {
+                        let info = match read_proxy_header(&mut stream, &trusted, peer).await {
+                            Ok(info) => info,
+                            Err(error) => {
+                                eprintln!(
+                                    "隧道 {}/{} 入口 PP 解析失败（来源 {peer}）：{error:#}",
+                                    tunnel.user, tunnel.name
+                                );
+                                return;
+                            }
+                        };
+                        if info.source.ip() != peer.ip() {
+                            eprintln!(
+                                "隧道 {}/{} 入口 PP 声称源 {} 与 socket 源 {peer} 不一致",
+                                tunnel.user, tunnel.name, info.source
+                            );
+                        }
+                        let source = info.source;
+                        let destination = info.destination;
+                        if let Err(error) = handle_visitor(
+                            app,
+                            session,
+                            tunnel,
+                            stream,
+                            source,
+                            local,
+                            Some(destination),
+                        )
+                        .await
+                        {
+                            eprintln!("访客 {source} 结束：{error:#}");
+                        }
+                    })
+                    .detach();
+                } else {
+                    spawn_connection(async move {
+                        if let Err(error) =
+                            handle_visitor(app, session, tunnel, stream, peer, local, None).await
+                        {
+                            eprintln!("访客 {peer} 结束：{error:#}");
+                        }
+                    })
+                    .detach();
+                }
             }
             Err(error) => {
                 eprintln!("隧道端口 accept 失败：{error}");
@@ -751,6 +818,72 @@ async fn run_tunnel_listener(app: Arc<App>, tunnel: Arc<Tunnel>, listener: Liste
             }
         }
     }
+}
+
+/// 读取入口 PROXY protocol 头（v1 或 v2）。
+///
+/// 信任边界：来源 socket 地址必须命中 `trusted_proxies`，否则不读取任何字节
+/// 直接拒绝。读取总时长受 5 s 超时约束；返回的 `ProxyInfo` 已校验为
+/// `Protocol::Stream`（TCP）。语义与 Tokio 版 `read_proxy_header` 一致。
+async fn read_proxy_header(
+    stream: &mut Stream,
+    trusted: &crate::trust::TrustedProxies,
+    peer: SocketAddr,
+) -> Result<srcp_proxy::ProxyInfo> {
+    if !trusted.contains(peer.ip()) {
+        anyhow::bail!("源地址不在 trusted_proxies 中");
+    }
+    const SIGNATURE: &[u8; 12] = b"\r\n\r\n\x00\r\nQUIT\n";
+    let header = time::timeout(Duration::from_secs(5), async {
+        // 注意：`[u8; N]` 是 Copy，必须使用 `read_exact` 返回的缓冲区（BufResult
+        // 的第二个字段），传入的数组只是初值副本，写回不会落到原变量。
+        let compio::BufResult(result, first) = stream.read_exact([0u8; 12]).await;
+        result.context("读取 PP 首部失败")?;
+        if &first == SIGNATURE {
+            let compio::BufResult(result, fixed) = stream.read_exact([0u8; 4]).await;
+            result.context("读取 PP v2 头失败")?;
+            let length = u16::from_be_bytes([fixed[2], fixed[3]]) as usize;
+            if 16 + length > srcp_proxy::MAX_HEADER_LEN {
+                anyhow::bail!("PP v2 头超过 536 字节");
+            }
+            let compio::BufResult(result, rest) = stream.read_exact(vec![0u8; length]).await;
+            result.context("读取 PP v2 地址失败")?;
+            let mut header = Vec::with_capacity(16 + length);
+            header.extend_from_slice(&first);
+            header.extend_from_slice(&fixed);
+            header.extend_from_slice(&rest);
+            Ok(header)
+        } else if first.starts_with(b"PROXY ") {
+            let mut header = first.to_vec();
+            while !header.ends_with(b"\r\n") {
+                if header.len() >= srcp_proxy::v1::MAX_LEN {
+                    anyhow::bail!("PP v1 头超过 107 字节");
+                }
+                let compio::BufResult(result, byte) = stream.read_exact([0u8; 1]).await;
+                result.context("读取 PP v1 头失败")?;
+                header.push(byte[0]);
+            }
+            Ok(header)
+        } else {
+            anyhow::bail!("不是 PROXY protocol 头")
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("读取 PP 头超时"))??;
+
+    let version = if header.starts_with(SIGNATURE) {
+        srcp_proxy::ProxyProtocol::V2
+    } else {
+        srcp_proxy::ProxyProtocol::V1
+    };
+    let info = srcp_proxy::parse(&header, version)?;
+    if info.header_len != header.len() {
+        anyhow::bail!("PP 头长度不一致");
+    }
+    if info.protocol != srcp_proxy::Protocol::Stream {
+        anyhow::bail!("TCP 入口收到 Datagram PP 头");
+    }
+    Ok(info)
 }
 
 async fn handle_connection(
@@ -1695,14 +1828,16 @@ async fn handle_visitor(
     stream: Stream,
     peer: SocketAddr,
     local: Option<SocketAddr>,
+    dst_override: Option<SocketAddr>,
 ) -> Result<()> {
     let Some(connection) = session.choose_data() else {
         drop(stream);
         return Ok(());
     };
-    let dst_addr = stream
-        .local_addr()
-        .ok()
+    // 入口 PP 解析到 destination 时优先使用（与 Tokio 一致）；否则取
+    // accepted 的本地地址，最后回退到隧道配置。
+    let dst_addr = dst_override
+        .or_else(|| stream.local_addr().ok())
         .or(local)
         .unwrap_or_else(|| SocketAddr::new(tunnel.bind, tunnel.remote_port));
     let (tx, mut rx) = mpsc::unbounded::<StreamEvent>();
@@ -2397,7 +2532,7 @@ mod tests {
             });
             let tunnel_task = spawn_connection({
                 let app = app.clone();
-                async move { run_tunnel_listener(app, tunnel_config, tunnel).await }
+                async move { run_tunnel_listener(app, tunnel_config, tunnel, false).await }
             });
             // 让监听任务进入 accept 分支并登记 shutdown 等待者。
             time::sleep(Duration::from_millis(50)).await;
@@ -2634,6 +2769,114 @@ mod tests {
             )
             .await
             .expect("无活跃流应立即完成");
+        });
+    }
+
+    /// 回归：入口 PP 读取必须使用 `read_exact` 返回的缓冲区（`[u8; N]` 是
+    /// Copy，传入值只是副本）；v2/v1 的源/目的地址必须解析正确；非 PROXY
+    /// 头与不在 trusted_proxies 中的来源必须拒绝。
+    #[test]
+    fn compio_read_proxy_header_parses_v2_v1_and_rejects_untrusted() {
+        let runtime = Runtime::new().expect("Compio 运行时");
+        runtime.block_on(async {
+            let listener = Listener::bind("127.0.0.1:0").await.expect("绑定");
+            let address = listener.local_addr().expect("地址");
+            let trusted = TrustedProxies::parse(&["127.0.0.1/32".to_owned()]).expect("CIDR");
+
+            // v2：198.51.100.23:34567 -> 203.0.113.9:41000
+            let v2 = {
+                let mut addr = Vec::new();
+                addr.extend_from_slice(&[198, 51, 100, 23]);
+                addr.extend_from_slice(&[203, 0, 113, 9]);
+                addr.extend_from_slice(&34567u16.to_be_bytes());
+                addr.extend_from_slice(&41000u16.to_be_bytes());
+                let mut header = b"\r\n\r\n\x00\r\nQUIT\n".to_vec();
+                header.extend_from_slice(&[0x21, 0x11]);
+                header.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+                header.extend_from_slice(&addr);
+                header
+            };
+            let writer = std::thread::spawn(move || {
+                let mut stream = StdTcpStream::connect(address).expect("连接");
+                stream.write_all(&v2).expect("写 v2");
+                stream.flush().expect("刷新");
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            let (mut stream, peer) = accept(&listener).await.expect("accept");
+            let info = read_proxy_header(&mut stream, &trusted, peer)
+                .await
+                .expect("v2 应解析成功");
+            assert_eq!(info.source, "198.51.100.23:34567".parse().expect("源"));
+            assert_eq!(info.destination, "203.0.113.9:41000".parse().expect("目的"));
+            writer.join().expect("写线程");
+
+            // v1：相同地址。
+            let writer = std::thread::spawn(move || {
+                let mut stream = StdTcpStream::connect(address).expect("连接");
+                stream
+                    .write_all(b"PROXY TCP4 198.51.100.23 203.0.113.9 34567 41000\r\n")
+                    .expect("写 v1");
+                stream.flush().expect("刷新");
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            let (mut stream, peer) = accept(&listener).await.expect("accept");
+            let info = read_proxy_header(&mut stream, &trusted, peer)
+                .await
+                .expect("v1 应解析成功");
+            assert_eq!(info.source, "198.51.100.23:34567".parse().expect("源"));
+            assert_eq!(info.destination, "203.0.113.9:41000".parse().expect("目的"));
+            writer.join().expect("写线程");
+
+            // 非 PROXY 头：立即拒绝，不能按直连放行。
+            let writer = std::thread::spawn(move || {
+                let mut stream = StdTcpStream::connect(address).expect("连接");
+                stream.write_all(b"GET / HTTP/1.0\r\n\r\n").expect("写");
+                stream.flush().expect("刷新");
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            let (mut stream, peer) = accept(&listener).await.expect("accept");
+            let error = read_proxy_header(&mut stream, &trusted, peer)
+                .await
+                .expect_err("非 PP 头必须拒绝");
+            assert!(
+                error.to_string().contains("不是 PROXY protocol 头"),
+                "{error}"
+            );
+            writer.join().expect("写线程");
+
+            // v1 UNKNOWN（合法但无地址）：应在超时前读完头并立即拒绝，
+            // 不能因为尾部检查而挂满 5 s，也不能按直连放行。
+            let writer = std::thread::spawn(move || {
+                let mut stream = StdTcpStream::connect(address).expect("连接");
+                stream.write_all(b"PROXY UNKNOWN\r\n").expect("写 UNKNOWN");
+                stream.flush().expect("刷新");
+                std::thread::sleep(Duration::from_millis(100));
+            });
+            let (mut stream, peer) = accept(&listener).await.expect("accept");
+            let result = time::timeout(
+                Duration::from_millis(500),
+                read_proxy_header(&mut stream, &trusted, peer),
+            )
+            .await;
+            let error = result
+                .expect("读取 PROXY UNKNOWN 不应挂满 5 s 超时")
+                .expect_err("UNKNOWN 头没有地址，应拒绝");
+            assert!(error.to_string().contains("地址"), "{error}");
+            writer.join().expect("写线程");
+
+            // 来源不在 trusted_proxies：不读取任何字节，直接拒绝。
+            let untrusted = TrustedProxies::parse(&["10.0.0.0/8".to_owned()]).expect("CIDR");
+            let writer = std::thread::spawn(move || {
+                let stream = StdTcpStream::connect(address).expect("连接");
+                std::thread::sleep(Duration::from_millis(100));
+                drop(stream);
+            });
+            let (mut stream, peer) = accept(&listener).await.expect("accept");
+            let error = read_proxy_header(&mut stream, &untrusted, peer)
+                .await
+                .expect_err("不受信任来源必须拒绝");
+            assert!(error.to_string().contains("trusted_proxies"), "{error}");
+            writer.join().expect("写线程");
         });
     }
 }

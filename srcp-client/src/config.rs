@@ -530,9 +530,11 @@ impl Config {
             .find(|tunnel| tunnel.user == user && tunnel.name == name)
     }
 
-    /// Compio + TCP 后端的能力门禁：连接池扩缩、出口 PROXY protocol、
-    /// 多公钥轮换等配置尚未在 Compio 客户端实现，启动前显式拒绝，
-    /// 避免静默降级（例如目标服务期待 PP 头而实际收不到）。
+    /// Compio + TCP 后端的能力门禁。
+    ///
+    /// 出口 PROXY protocol v1/v2、`data_connections = "auto"` 扩缩与 TCP
+    /// 多公钥回退均已实现，配置加载阶段的合法性校验同样适用于 Compio；
+    /// 仅剩非 TCP 传输（QUIC/KCP）尚未接入，必须 fail-closed 拒绝。
     #[cfg(feature = "compio-backend")]
     pub fn validate_compio_tcp(&self) -> Result<()> {
         if self.transport != Transport::Tcp {
@@ -540,30 +542,6 @@ impl Config {
                 "Compio 后端只支持 TCP 传输（transport = {:?}）；QUIC/KCP 请改用 Tokio 后端",
                 self.transport
             );
-        }
-        if self.public_keys.len() > 1 {
-            bail!(
-                "Compio 客户端尚未支持 server_public_key 多公钥轮换；请只配置当前公钥或改用 Tokio 后端"
-            );
-        }
-        if self.data_connections == DataConnections::Auto {
-            bail!(
-                "Compio 客户端尚未实现 data_connections = \"auto\" 扩缩；请改用固定整数条数或 Tokio 后端"
-            );
-        }
-        for tunnel in &self.tunnels {
-            if tunnel.proxy_protocol != ProxyProtocol::Off {
-                bail!(
-                    "Compio 后端尚未实现出口 PROXY protocol：隧道 {}/{} 配置了 proxy_protocol={}，请改用 Tokio 后端或改为 off",
-                    tunnel.user,
-                    tunnel.name,
-                    if tunnel.proxy_protocol == ProxyProtocol::V1 {
-                        "v1"
-                    } else {
-                        "v2"
-                    }
-                );
-            }
         }
         Ok(())
     }
@@ -725,36 +703,27 @@ mod tests {
 
     #[cfg(feature = "compio-backend")]
     #[test]
-    fn compio_rejects_unimplemented_transport_pool_and_proxy_options() {
+    fn compio_accepts_tcp_proxy_pool_and_multi_key_options() {
         let mut config = compio_client_fixture();
 
-        // 出口 PP 必须先拒绝，不能用 off 语义悄悄省略 header。
+        // 出口 PP v1/v2 已实现，必须放行（不能静默按 off 处理）。
         for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
             config.tunnels[0].proxy_protocol = version;
-            let error = config
-                .validate_compio_tcp()
-                .expect_err("出口 PP 必须 fail-closed");
-            assert!(error.to_string().contains("出口 PROXY protocol"), "{error}");
+            config.validate_compio_tcp().expect("出口 PP 应放行");
         }
         config.tunnels[0].proxy_protocol = ProxyProtocol::Off;
 
-        // auto 池当前按 min 建固定条数，属于会悄悄改变行为的配置，必须拒绝。
+        // auto 池扩缩已实现。
         config.data_connections = DataConnections::Auto;
-        let error = config
-            .validate_compio_tcp()
-            .expect_err("auto 池必须显式拒绝");
-        assert!(error.to_string().contains("auto"), "{error}");
+        config.validate_compio_tcp().expect("auto 池应放行");
         config.data_connections = DataConnections::Fixed(2);
 
-        // 多公钥轮换尚未接入 Compio 客户端，不能只取第一把。
+        // TCP 多公钥回退已实现。
         config.public_keys.push(config.public_key);
-        let error = config
-            .validate_compio_tcp()
-            .expect_err("多公钥必须显式拒绝");
-        assert!(error.to_string().contains("server_public_key"), "{error}");
+        config.validate_compio_tcp().expect("多公钥应放行");
         config.public_keys.truncate(1);
 
-        // QUIC/KCP 传输未接入。
+        // QUIC/KCP 传输仍未接入，必须拒绝。
         for transport in [Transport::Quic, Transport::Kcp] {
             config.transport = transport;
             let error = config.validate_compio_tcp().expect_err("非 TCP 必须拒绝");

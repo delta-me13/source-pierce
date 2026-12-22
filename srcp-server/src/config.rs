@@ -718,36 +718,15 @@ impl Config {
         })
     }
 
-    /// Compio + TCP 后端的能力门禁：配置了尚未实现的入口 PROXY protocol
-    /// 时必须 fail-closed，避免运维误以为连接已经过可信代理校验。
+    /// Compio + TCP 后端的能力门禁。
+    ///
+    /// 入口 PROXY protocol（v1/v2、独立 `proxy_protocol_port`、`trusted_proxies`）
+    /// 已实现，配置加载阶段完成的校验（`proxy_protocol_port` 不能为 0 /
+    /// 端口冲突 / 启用 PP 时必须非空 `trusted_proxies`）同样适用于 Compio。
+    /// 目前没有仅属于 Compio 的额外 TCP 入口限制；保留该函数作为 Compio
+    /// 启动前的门禁入口，后续未实现能力应在此 fail-closed。
     #[cfg(feature = "compio-backend")]
     pub fn validate_compio_tcp(&self) -> Result<()> {
-        if !self.trusted_proxies.is_empty() {
-            bail!(
-                "Compio 后端尚未实现入口 PROXY protocol，不支持 server.trusted_proxies；请移除该配置或改用 Tokio 后端"
-            );
-        }
-        for tunnel in &self.tunnels {
-            if tunnel.proto == Proto::Tcp && tunnel.proxy_protocol != ProxyProtocol::Off {
-                bail!(
-                    "Compio 后端尚未实现入口 PROXY protocol：隧道 {}/{} 配置了 proxy_protocol={}，请改用 Tokio 后端或关闭入口 PP",
-                    tunnel.user,
-                    tunnel.name,
-                    if tunnel.proxy_protocol == ProxyProtocol::V1 {
-                        "v1"
-                    } else {
-                        "v2"
-                    }
-                );
-            }
-            if tunnel.proxy_protocol_port.is_some() {
-                bail!(
-                    "Compio 后端尚未实现入口 PROXY protocol：隧道 {}/{} 配置了 proxy_protocol_port，请改用 Tokio 后端或移除该端口",
-                    tunnel.user,
-                    tunnel.name
-                );
-            }
-        }
         Ok(())
     }
 }
@@ -921,33 +900,69 @@ mod tests {
 
     #[cfg(feature = "compio-backend")]
     #[test]
-    fn compio_rejects_ingress_proxy_protocol_configs() {
+    fn compio_accepts_tcp_ingress_proxy_protocol_configs() {
         // 纯 TCP 直连配置应通过门禁。
         let mut config = compio_config_fixture();
         config.tunnels = vec![compio_tcp_tunnel("echo")];
         config.validate_compio_tcp().expect("纯 TCP 应放行");
 
-        // 入口 PP v1/v2 均必须拒绝，不能悄悄按直连处理。
+        // 入口 PP v1/v2 与独立 proxy_protocol_port 已在 Compio 实现。
         for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
             config.tunnels[0].proxy_protocol = version;
-            let error = config
-                .validate_compio_tcp()
-                .expect_err("入口 PP 必须 fail-closed");
-            assert!(error.to_string().contains("入口 PROXY protocol"), "{error}");
+            config.validate_compio_tcp().expect("入口 PP 应放行");
         }
-
-        // 仅配置 proxy_protocol_port 同样拒绝。
-        config.tunnels[0].proxy_protocol = ProxyProtocol::Off;
         config.tunnels[0].proxy_protocol_port = Some(18081);
-        assert!(config.validate_compio_tcp().is_err());
+        config.validate_compio_tcp().expect("独立 PP 端口应放行");
 
-        // 即使没有入口 PP，trusted_proxies 也不能被静默忽略。
-        config.tunnels[0].proxy_protocol_port = None;
+        // trusted_proxies 本身不再被拒绝；启用 PP 时必须非空由配置加载校验。
         config.trusted_proxies = TrustedProxies::parse(&["10.0.0.0/8".to_owned()]).expect("CIDR");
-        let error = config
+        config
             .validate_compio_tcp()
-            .expect_err("trusted_proxies 必须 fail-closed");
+            .expect("trusted_proxies 应放行");
+    }
+
+    #[cfg(feature = "compio-backend")]
+    #[test]
+    fn ingress_proxy_protocol_requires_trusted_proxies_at_load() {
+        // 配置加载层仍强制：启用入口 PP 但 trusted_proxies 为空必须失败，
+        // 对 Tokio 与 Compio 两种构建一致。
+        let dir = std::env::temp_dir().join(format!("srcp-pp-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let key_path = dir.join("k1.key");
+        crate::keygen::generate(&key_path).expect("生成身份");
+        let key_text = key_path.to_string_lossy().replace('\\', "/");
+        let config_text = format!(
+            r#"
+[server]
+public_listen = "127.0.0.1"
+
+[[server.identity]]
+id = "k1"
+key = "{key_text}"
+listen_tcp = "127.0.0.1:28080"
+
+[[server.token]]
+secret = "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+identity = "k1"
+client_id = "office-a"
+users = ["alice"]
+
+[[server.tunnel]]
+client_id = "office-a"
+user = "alice"
+name = "pp-in"
+proto = "tcp"
+remote_port = 28081
+proxy_protocol = "v2"
+proxy_protocol_port = 28082
+"#
+        );
+        let config_path = dir.join("server.toml");
+        std::fs::write(&config_path, config_text).expect("写配置");
+        let error = Config::load(&config_path).expect_err("启用入口 PP 必须有 trusted_proxies");
         assert!(error.to_string().contains("trusted_proxies"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "compio-backend")]

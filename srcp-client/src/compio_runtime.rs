@@ -9,10 +9,12 @@
 //!
 //! 本地准入按客户端（本会话）跨数据连接共享一份配额，大小取握手协商后的
 //! `buffer_bytes`；`GoAway{scale_down}` 使对应数据连接槽退出且不再补建。
+//! 出口 PROXY protocol v1/v2（目标连接后、`OpenAck` 前写出）、`auto` 连接池扩缩
+//! （与 Tokio 同策略：活跃流或待发送字节达阈值扩容、低负载且空闲超时后发
+//! `GoAway{scale_down}` 缩容）以及 TCP 多公钥回退均已接入。
 //!
-//! 第一步暂未接入（留待 P5 后续批次，Tokio 后端 [runtime.rs](runtime.rs) 均已实现）：
-//! UDP 转发、出口 PROXY protocol、`auto` 连接池扩缩、QUIC/KCP 传输。
-//! 未实现的配置项在启动前 fail-closed（见 [config.rs](config.rs)）。
+//! 暂未接入（留待 P5/P6 后续，Tokio 后端 [runtime.rs](runtime.rs) 均已实现）：
+//! UDP 转发、QUIC/KCP 传输。未实现的配置项在启动前 fail-closed（见 [config.rs](config.rs)）。
 //! 本文件与 Tokio 实现保持同构，便于逐项对齐。
 //!
 //! 与 Tokio 版的实现差异（Compio 约束所致，详见服务端 compio_runtime 的说明）：
@@ -21,7 +23,8 @@
 //! 会取消），中继循环只做信用与事件管理；`Notify` 等待方先建 future 再查条件。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -47,6 +50,7 @@ use srcp_core::session::{
 };
 use srcp_core::wire::{Caps, GoAwayCode, Proto, Status, caps};
 use srcp_core::{Error, Result as CoreResult};
+use srcp_proxy::Protocol as ProxyKind;
 use srcp_transport::{FramedRead, FramedStream, FramedWrite, Notify, connect, spawn_connection};
 
 use crate::config::{Config, DataConnections};
@@ -123,6 +127,8 @@ async fn run_session(
         notify: notify.clone(),
         max_frame,
         draining: AtomicBool::new(false),
+        active_streams: Arc::new(AtomicU32::new(0)),
+        pending_bytes: Arc::new(AtomicU64::new(0)),
     });
     spawn_connection(writer_task(
         control_write,
@@ -130,6 +136,7 @@ async fn run_session(
         rx,
         closed.clone(),
         notify.clone(),
+        control.pending_bytes.clone(),
     ))
     .detach();
 
@@ -187,69 +194,208 @@ async fn serve_inner(
 
     let requested = match config.data_connections {
         DataConnections::Fixed(value) => value,
-        // 第一步不实现 auto 扩缩：按池下限建立固定数量。
         DataConnections::Auto => config.pool.min.max(1),
     };
     let cap = max_data_connections.max(1);
-    let desired = requested.min(cap).max(1);
+    let mut desired = requested.min(cap).max(1);
+    let auto = matches!(config.data_connections, DataConnections::Auto);
+    let min_desired = config.pool.min.max(1).min(cap);
+    let max_desired = config.pool.max.max(min_desired).min(cap);
     if requested > cap {
         eprintln!("data_connections={requested} 超过服务端上限 {cap}，实际使用 {desired} 条");
     }
 
     // 本地准入按客户端（本会话）跨数据连接共享，大小采用握手协商后的
     // `buffer_bytes`（与 Tokio 运行时一致），而不是每条连接各自新建配额。
-    let admission = Arc::new(Admission::new(buffer_bytes));
-    let admission_notify = Arc::new(Notify::new());
+    let pool_state = Arc::new(PoolState::new(buffer_bytes));
+    let mut pool: Vec<compio::runtime::JoinHandle<()>> = Vec::new();
     for _ in 0..desired {
         spawn_data_task(
+            &mut pool,
             config.clone(),
             session_id,
             attach_token,
-            admission.clone(),
-            admission_notify.clone(),
+            pool_state.clone(),
             shutdown.clone(),
             stopped.clone(),
-        )
-        .detach();
+        );
     }
 
-    let result = control_loop(
+    // 与 Tokio 相同的 auto 扩缩策略：扩容看单连接峰值活跃流/待发送字节，
+    // 缩容挑活跃流最少的连接发 `GoAway{scale_down}`，空闲持续
+    // `scale_down_idle` 才真正缩；冷却周期与扩缩检查共用 `scale_cooldown`。
+    let mut low_since: Option<Instant> = None;
+    // 回收与扩缩共用一个节拍：两个同周期 Interval 放进同一个 select 会因
+    // `tick()` 每次重建、未完成 future 被 drop 而互相饿死（被优先分支重置
+    // 下一次到期时间）。fixed 模式 1 s 回收，auto 模式使用 scale_cooldown。
+    let maintenance_period = if auto {
+        config.pool.scale_cooldown.max(Duration::from_secs(1))
+    } else {
+        Duration::from_secs(1)
+    };
+    let mut maintenance_tick = time::interval(maintenance_period);
+    let mut control_future = Box::pin(control_loop(
         control_read,
         control_open,
         control.clone(),
         shutdown.clone(),
-    )
-    .await;
+    ));
+    let result = loop {
+        select_biased! {
+            result = control_future.as_mut().fuse() => break result,
+            _ = maintenance_tick.tick().fuse() => {
+                // 先回收已结束槽位（缩容退役、固定池异常退出或 panic）并按
+                // desired 补齐；缩容时 desired 已递减，退役槽位不会补回。
+                reap_finished_data_tasks(&mut pool).await;
+                while pool.len() < usize::from(desired) {
+                    spawn_data_task(
+                        &mut pool,
+                        config.clone(),
+                        session_id,
+                        attach_token,
+                        pool_state.clone(),
+                        shutdown.clone(),
+                        stopped.clone(),
+                    );
+                }
+                if !auto {
+                    continue;
+                }
+                    let active = pool_state.active_streams();
+                    let peak = pool_state.max_active_streams();
+                    let queued = pool_state.max_pending_bytes();
+                    let stream_pressure = peak >= config.pool.scale_up_streams;
+                    let queue_pressure = config.pool.scale_up_queue_bytes > 0
+                        && queued >= config.pool.scale_up_queue_bytes;
+                    if (stream_pressure || queue_pressure) && desired < max_desired {
+                        desired += 1;
+                        low_since = None;
+                        spawn_data_task(
+                            &mut pool,
+                            config.clone(),
+                            session_id,
+                            attach_token,
+                            pool_state.clone(),
+                            shutdown.clone(),
+                            stopped.clone(),
+                        );
+                        println!(
+                            "连接池扩容到 {desired} 条（活跃流 {active}，待发送 {queued} 字节）"
+                        );
+                    } else if desired > min_desired
+                        && pool_state
+                            .pick_draining_candidate(config.pool.scale_down_streams)
+                            .is_some()
+                    {
+                        let since = *low_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= config.pool.scale_down_idle
+                            && let Some(connection) =
+                                pool_state.pick_draining_candidate(config.pool.scale_down_streams)
+                        {
+                            connection.draining.store(true, Ordering::Relaxed);
+                            let goaway = srcp_core::session::GoAway {
+                                code: GoAwayCode::ScaleDown,
+                                reason: "连接池缩容".to_owned(),
+                            };
+                            if let Ok(frame) = goaway.to_frame() {
+                                connection.try_send(FrameType::GoAway, 0, frame.payload().to_vec());
+                            }
+                            let forced = connection.clone();
+                            let forced_shutdown = shutdown.clone();
+                            spawn_connection(async move {
+                                select_biased! {
+                                    _ = forced_shutdown.notified().fuse() => {}
+                                    _ = time::sleep(Duration::from_secs(35)).fuse() => {
+                                        forced.shutdown();
+                                    }
+                                }
+                            })
+                            .detach();
+                            desired -= 1;
+                            low_since = None;
+                            println!("连接池缩容到 {desired} 条（活跃流 {active}）");
+                        }
+                    } else {
+                        low_since = None;
+                    }
+                }
+        }
+    };
 
     stopped.store(true, Ordering::Relaxed);
     shutdown.notify_waiters();
     control.shutdown();
+    pool_state.shutdown_all();
+    // JoinHandle 的 Drop 会取消任务；与 Tokio 的 abort_all 对应。
+    drop(pool);
     result
 }
 
 async fn connect_handshake(
     config: &Config,
 ) -> Result<(ClientEstablished, SessionCodec, FramedRead, FramedWrite)> {
-    let stream = time::timeout(Duration::from_secs(10), connect(config.server))
-        .await
-        .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
-        .with_context(|| format!("连接服务端 {} 失败", config.server))?;
-    let mut framed = FramedStream::new(stream);
-    let (established, codec) = client_handshake(&mut framed, config).await?;
-    let (read, write) = framed.into_split();
-    Ok((established, codec, read, write))
+    // TCP 多公钥轮换：按配置顺序尝试，当前公钥不被服务端接受（未切换或已切走）
+    // 时回退到下一把；与 Tokio 客户端一致。
+    let mut last_error: Option<anyhow::Error> = None;
+    for (index, key) in config.public_keys.iter().enumerate() {
+        let stream = time::timeout(Duration::from_secs(10), connect(config.server))
+            .await
+            .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
+            .with_context(|| format!("连接服务端 {} 失败", config.server))?;
+        let mut framed = FramedStream::new(stream);
+        match client_handshake(&mut framed, config, *key).await {
+            Ok((established, codec)) => {
+                if index > 0 {
+                    println!(
+                        "服务端公钥回退成功：使用第 {} 把公钥 {}",
+                        index + 1,
+                        key.key_id_hex()
+                    );
+                }
+                let (read, write) = framed.into_split();
+                return Ok((established, codec, read, write));
+            }
+            Err(error) => {
+                if index + 1 < config.public_keys.len()
+                    && handshake_error_allows_key_fallback(&error)
+                {
+                    eprintln!(
+                        "使用服务端公钥 {} 握手失败：{error}；尝试下一把公钥（轮换回退）",
+                        key.key_id_hex()
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("没有可用的服务端公钥")))
+}
+
+/// 是否值得用下一把公钥重试：当前公钥在预认证阶段不被接受时，服务端会
+/// 静默断开，客户端表现为握手 I/O 失败/超时；而服务端已明确回 `HandshakeError`
+/// （如 `BadMac`/版本或套件不匹配）说明握手已到达认证阶段，换钥匙无济于事。
+fn handshake_error_allows_key_fallback(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<Error>() {
+        Some(Error::Malformed(_)) | Some(Error::PeerClosed) => true,
+        // 某些实现可能对未知身份显式回 `HandshakeError{Unauthorized}`。
+        Some(Error::HandshakeRejected { status, .. }) => *status == Status::Unauthorized,
+        _ => false,
+    }
 }
 
 async fn client_handshake(
     framed: &mut FramedStream,
     config: &Config,
+    public_key: srcp_core::crypto::PublicKey,
 ) -> Result<(ClientEstablished, SessionCodec)> {
     let mut caps = Caps::NONE;
     if config.zstd {
         caps = Caps::from_bits(caps::ZSTD);
     }
     let mut handshake = ClientHandshake::new(ClientConfig {
-        public_key: config.public_key,
+        public_key,
         token: config.token.clone(),
         transport: config.transport,
         caps,
@@ -339,36 +485,92 @@ struct Connection {
     notify: Arc<Notify>,
     max_frame: u32,
     draining: AtomicBool,
+    /// 本连接上当前活跃的流数（登记即加一、移除减一），用于 `auto` 扩容/缩容。
+    active_streams: Arc<AtomicU32>,
+    /// 已入队但尚未交给写任务写出的 `Data` 字节数，用于 `auto` 扩容。
+    /// 写任务只持有该计数（与 Tokio 版相同），不持有 `Connection`，
+    /// 避免「写任务 → Connection → tx → 通道吊住写任务」的自持环。
+    pending_bytes: Arc<AtomicU64>,
 }
 
 impl Connection {
     fn send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) -> bool {
+        self.send_with_flags(frame_type, 0, stream_id, payload)
+    }
+
+    fn send_with_flags(
+        &self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.tx
+        let is_data = frame_type == FrameType::Data;
+        let len = payload.len() as u64;
+        if is_data {
+            self.pending_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+        let sent = self
+            .tx
             .unbounded_send(WriterMessage::Frame(Outbound {
                 frame_type,
-                flags: 0,
+                flags,
                 stream_id,
                 payload,
             }))
-            .is_ok()
+            .is_ok();
+        if is_data && !sent {
+            self.pending_bytes.fetch_sub(len, Ordering::Relaxed);
+        }
+        sent
     }
 
     fn try_send(&self, frame_type: FrameType, stream_id: u32, payload: Vec<u8>) {
-        let _ = self.tx.unbounded_send(WriterMessage::Frame(Outbound {
-            frame_type,
-            flags: 0,
-            stream_id,
-            payload,
-        }));
+        self.try_send_with_flags(frame_type, 0, stream_id, payload);
+    }
+
+    fn try_send_with_flags(
+        &self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: Vec<u8>,
+    ) {
+        let is_data = frame_type == FrameType::Data;
+        let len = payload.len() as u64;
+        if is_data {
+            self.pending_bytes.fetch_add(len, Ordering::Relaxed);
+        }
+        if self
+            .tx
+            .unbounded_send(WriterMessage::Frame(Outbound {
+                frame_type,
+                flags,
+                stream_id,
+                payload,
+            }))
+            .is_err()
+            && is_data
+        {
+            self.pending_bytes.fetch_sub(len, Ordering::Relaxed);
+        }
     }
 
     fn shutdown(&self) {
         self.closed.store(true, Ordering::Relaxed);
         let _ = self.tx.unbounded_send(WriterMessage::Shutdown);
         self.notify.notify_waiters();
+    }
+}
+
+fn take_pending(pending: &AtomicU64, message: &WriterMessage) {
+    if let WriterMessage::Frame(frame) = message
+        && frame.frame_type == FrameType::Data
+    {
+        pending.fetch_sub(frame.payload.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -400,6 +602,7 @@ async fn writer_task(
     mut rx: mpsc::UnboundedReceiver<WriterMessage>,
     closed: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    pending: Arc<AtomicU64>,
 ) {
     loop {
         // 先创建 notified future 再检查条件：若通知发生在检查之后、select
@@ -408,6 +611,7 @@ async fn writer_task(
         // 先排空已入队的帧（例如 GoAway），再真正关闭。
         if closed.load(Ordering::Relaxed) {
             while let Ok(message) = rx.try_recv() {
+                take_pending(&pending, &message);
                 if !write_message(&mut write, &mut seal, message).await {
                     break;
                 }
@@ -419,6 +623,7 @@ async fn writer_task(
             message = rx.recv().fuse() => {
                 match message {
                     Ok(message) => {
+                        take_pending(&pending, &message);
                         if !write_message(&mut write, &mut seal, message).await {
                             break;
                         }
@@ -609,16 +814,32 @@ async fn control_loop(
     Ok(())
 }
 
+/// 回收已经结束的数据连接槽任务。正常退役（缩容/停止）静默移除；
+/// panic 等异常结束会记录 `JoinError`，随后由调用方按 `desired` 补建槽位。
+async fn reap_finished_data_tasks(pool: &mut Vec<compio::runtime::JoinHandle<()>>) {
+    let mut index = 0;
+    while index < pool.len() {
+        if pool[index].is_finished() {
+            let handle = pool.remove(index);
+            if let Err(error) = handle.await {
+                eprintln!("数据连接任务异常终止：{error}");
+            }
+        } else {
+            index += 1;
+        }
+    }
+}
+
 fn spawn_data_task(
+    pool: &mut Vec<compio::runtime::JoinHandle<()>>,
     config: Arc<Config>,
     session_id: u64,
     attach_token: [u8; 16],
-    admission: Arc<Admission>,
-    admission_notify: Arc<Notify>,
+    pool_state: Arc<PoolState>,
     shutdown: Arc<Notify>,
     stopped: Arc<AtomicBool>,
-) -> compio::runtime::JoinHandle<()> {
-    spawn_connection(async move {
+) {
+    let handle = spawn_connection(async move {
         // 每个池槽独立维护退避，避免一条坏连接拖慢其余连接。
         let mut backoff = ReconnectBackoff::new();
         loop {
@@ -633,9 +854,9 @@ fn spawn_data_task(
                 config.clone(),
                 session_id,
                 attach_token,
-                admission.clone(),
-                admission_notify.clone(),
                 shutdown.clone(),
+                pool_state.stats.clone(),
+                pool_state.clone(),
             )
             .await
             {
@@ -654,16 +875,17 @@ fn spawn_data_task(
                 _ = time::sleep(delay).fuse() => {}
             }
         }
-    })
+    });
+    pool.push(handle);
 }
 
 async fn run_data_connection(
     config: Arc<Config>,
     session_id: u64,
     attach_token: [u8; 16],
-    admission: Arc<Admission>,
-    admission_notify: Arc<Notify>,
     shutdown: Arc<Notify>,
+    stats: Arc<PoolStats>,
+    pool_state: Arc<PoolState>,
 ) -> Result<DataExit> {
     let (established, cipher, read, write) = connect_handshake(&config).await?;
     let (seal, open) = cipher.split();
@@ -671,7 +893,9 @@ async fn run_data_connection(
     let (tx, rx) = mpsc::unbounded::<WriterMessage>();
     let closed = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
-    let connection_id = next_connection_id();
+    let connection_id = pool_state.next_connection_id();
+    let active_streams = Arc::new(AtomicU32::new(0));
+    let pending_bytes = Arc::new(AtomicU64::new(0));
     let connection = Arc::new(Connection {
         id: connection_id,
         tx,
@@ -679,12 +903,22 @@ async fn run_data_connection(
         notify: notify.clone(),
         max_frame,
         draining: AtomicBool::new(false),
+        active_streams: active_streams.clone(),
+        pending_bytes: pending_bytes.clone(),
     });
     println!(
         "数据连接 conn={connection_id} 已建立，来自 {}",
         config.server
     );
-    spawn_connection(writer_task(write, seal, rx, closed.clone(), notify.clone())).detach();
+    spawn_connection(writer_task(
+        write,
+        seal,
+        rx,
+        closed.clone(),
+        notify.clone(),
+        pending_bytes,
+    ))
+    .detach();
 
     let attach = Attach {
         session_id,
@@ -703,18 +937,31 @@ async fn run_data_connection(
         connection_max: MAX_CONNECTION_WINDOW,
         window_notify: Notify::new(),
         stream_notify: Notify::new(),
+        stats,
+        active_streams,
         recv_connection: Mutex::new(established.connection_window),
         connection_recv_initial: established.connection_window,
         stream_recv_initial: established.stream_window,
-        admission,
-        admission_notify,
+        admission: pool_state.admission.clone(),
+        admission_notify: pool_state.admission_notify.clone(),
     });
+    pool_state.register(connection.clone());
+    // 守卫在函数返回或 panic 展开时执行收尾（注销/关闭/通知流事件）。
+    let _guard = PoolConnectionGuard {
+        pool: pool_state.clone(),
+        connection: connection.clone(),
+        data: data.clone(),
+    };
 
     let result = data_loop_inner(config, data.clone(), read, open, shutdown).await;
-    connection.shutdown();
-    data.close_streams();
+    // 缩容/主动关闭的连接不再补建该槽位（与 Tokio 版一致）。
+    let exit = if connection.draining.load(Ordering::Relaxed) {
+        Ok(DataExit::Retired)
+    } else {
+        result
+    };
     println!("数据连接 conn={connection_id} 已关闭");
-    result
+    exit
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -741,18 +988,126 @@ fn control_backoff_should_reset(registered_at: Option<Instant>, now: Instant) ->
     registered_at.is_some_and(|at| now.saturating_duration_since(at) >= DATA_CONNECTION_STABLE)
 }
 
-static NEXT_CONNECTION_ID: AtomicU32 = AtomicU32::new(1);
-
-fn next_connection_id() -> u64 {
-    u64::from(NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed))
-}
-
 #[derive(Debug)]
 enum StreamEvent {
     Data { bytes: Vec<u8>, lease: BudgetLease },
     WindowUpdate(u32),
     Close(Close),
     Closed,
+}
+
+/// 会话级池统计（跨数据连接），用于 `auto` 扩容判据与日志。
+#[derive(Default)]
+struct PoolStats {
+    active_streams: AtomicU32,
+}
+
+/// 会话级连接池状态：在册数据连接、共享本地准入与 ID 分配。
+struct PoolState {
+    stats: Arc<PoolStats>,
+    connections: Mutex<Vec<Arc<Connection>>>,
+    next_id: AtomicU64,
+    admission: Arc<Admission>,
+    admission_notify: Arc<Notify>,
+}
+
+impl PoolState {
+    fn new(buffer_bytes: u32) -> Self {
+        Self {
+            stats: Arc::new(PoolStats::default()),
+            connections: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            admission: Arc::new(Admission::new(buffer_bytes)),
+            admission_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn next_connection_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed).max(1)
+    }
+
+    fn register(&self, connection: Arc<Connection>) {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .push(connection);
+    }
+
+    fn unregister(&self, connection: &Arc<Connection>) {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .retain(|candidate| !Arc::ptr_eq(candidate, connection));
+    }
+
+    /// 会话退出时显式关闭所有在册连接，不依赖任务自身的收尾路径。
+    fn shutdown_all(&self) {
+        let connections: Vec<Arc<Connection>> = self
+            .connections
+            .lock()
+            .expect("connections 锁")
+            .iter()
+            .cloned()
+            .collect();
+        for connection in connections {
+            connection.shutdown();
+        }
+    }
+
+    fn active_streams(&self) -> u32 {
+        self.stats.active_streams.load(Ordering::Relaxed)
+    }
+
+    fn max_active_streams(&self) -> u32 {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .iter()
+            .map(|connection| connection.active_streams.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn max_pending_bytes(&self) -> u64 {
+        self.connections
+            .lock()
+            .expect("connections 锁")
+            .iter()
+            .map(|connection| connection.pending_bytes.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 缩容候选：排除正在排空/已关闭的连接，活跃流数不超过 `max_active`，
+    /// 取活跃流最少的一条（同分取先登记者）。
+    fn pick_draining_candidate(&self, max_active: u32) -> Option<Arc<Connection>> {
+        let connections = self.connections.lock().expect("connections 锁");
+        connections
+            .iter()
+            .filter(|connection| {
+                !connection.draining.load(Ordering::Relaxed)
+                    && !connection.closed.load(Ordering::Relaxed)
+                    && connection.active_streams.load(Ordering::Relaxed) <= max_active
+            })
+            .min_by_key(|connection| connection.active_streams.load(Ordering::Relaxed))
+            .cloned()
+    }
+}
+
+/// 数据连接的 RAII 收尾：正常返回、提前 `?` 或任务 panic 展开时都会
+/// 注销连接、关闭连接并通知流事件通道，避免 `PoolState` 残留与计数泄漏。
+struct PoolConnectionGuard {
+    pool: Arc<PoolState>,
+    connection: Arc<Connection>,
+    data: Arc<DataConnection>,
+}
+
+impl Drop for PoolConnectionGuard {
+    fn drop(&mut self) {
+        self.pool.unregister(&self.connection);
+        self.connection.shutdown();
+        self.data.close_streams();
+    }
 }
 
 struct DataConnection {
@@ -763,6 +1118,8 @@ struct DataConnection {
     connection_max: u32,
     window_notify: Notify,
     stream_notify: Notify,
+    stats: Arc<PoolStats>,
+    active_streams: Arc<AtomicU32>,
     recv_connection: Mutex<u32>,
     connection_recv_initial: u32,
     stream_recv_initial: u32,
@@ -863,11 +1220,18 @@ impl DataConnection {
                 recv_window: self.stream_recv_initial,
             },
         );
+        drop(streams);
+        self.stats.active_streams.fetch_add(1, Ordering::Relaxed);
+        self.active_streams.fetch_add(1, Ordering::Relaxed);
         true
     }
 
     fn remove_stream(&self, stream_id: u32) {
-        self.streams.lock().expect("streams 锁").remove(&stream_id);
+        let removed = self.streams.lock().expect("streams 锁").remove(&stream_id);
+        if removed.is_some() {
+            self.stats.active_streams.fetch_sub(1, Ordering::Relaxed);
+            self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        }
         self.stream_notify.notify_waiters();
     }
 
@@ -911,8 +1275,16 @@ impl DataConnection {
 
     fn close_streams(&self) {
         let mut streams = self.streams.lock().expect("streams 锁");
+        let count = streams.len() as u32;
         for (_, slot) in streams.drain() {
             let _ = slot.tx.unbounded_send(StreamEvent::Closed);
+        }
+        drop(streams);
+        if count > 0 {
+            self.stats
+                .active_streams
+                .fetch_sub(count, Ordering::Relaxed);
+            self.active_streams.fetch_sub(count, Ordering::Relaxed);
         }
     }
 }
@@ -1105,7 +1477,17 @@ async fn data_loop_inner(
                         let tx = {
                             let mut streams = data.streams.lock().expect("streams 锁");
                             if close.is_rst() {
-                                streams.remove(&frame.stream_id()).map(|slot| slot.tx)
+                                let removed = streams
+                                    .remove(&frame.stream_id())
+                                    .map(|slot| slot.tx);
+                                // RST 直接移除流状态；活跃流计数必须同步扣减，
+                                // 否则中继稍后 remove_stream 找不到槽位而漏减，
+                                // 导致 auto 扩缩统计偏高。
+                                if removed.is_some() {
+                                    data.stats.active_streams.fetch_sub(1, Ordering::Relaxed);
+                                    data.active_streams.fetch_sub(1, Ordering::Relaxed);
+                                }
+                                removed
                             } else {
                                 streams.get(&frame.stream_id()).map(|slot| slot.tx.clone())
                             }
@@ -1174,7 +1556,33 @@ async fn handle_open(
         return Ok(());
     }
 
-    let target =
+    // 出口 PP：先构造头再连目标，构造失败直接拒绝；目标连上后、回
+    // OpenAck 之前写出，目标服务看到的就是带真实源/目的地址的 PP 头。
+    let mut proxy_header = Vec::new();
+    if tunnel.proxy_protocol.is_enabled() {
+        let source = open.src_addr.to_socket_addr();
+        let Some(destination) = normalize_destination(source, open.dst_addr.to_socket_addr())
+        else {
+            send_open_error(&data, stream_id, Status::ProtocolError).await;
+            return Ok(());
+        };
+        if let Err(error) = srcp_proxy::encode(
+            tunnel.proxy_protocol,
+            ProxyKind::Stream,
+            source,
+            destination,
+            &mut proxy_header,
+        ) {
+            eprintln!(
+                "conn={} stream={stream_id} 构造 PROXY 头失败：{error}（src={source}, dst={destination}）",
+                data.connection.id
+            );
+            send_open_error(&data, stream_id, Status::ProtocolError).await;
+            return Ok(());
+        }
+    }
+
+    let mut target =
         match time::timeout(OPEN_TIMEOUT, compio::net::TcpStream::connect(tunnel.target)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
@@ -1195,6 +1603,31 @@ async fn handle_open(
             }
         };
 
+    if !proxy_header.is_empty() {
+        let write_result = time::timeout(OPEN_TIMEOUT, target.write_all(proxy_header)).await;
+        let failed = match write_result {
+            Ok(compio::BufResult(Ok(()), _)) => false,
+            Ok(compio::BufResult(Err(error), _)) => {
+                eprintln!(
+                    "conn={} stream={stream_id} 写 PROXY 头失败：{error}",
+                    data.connection.id
+                );
+                true
+            }
+            Err(_) => {
+                eprintln!(
+                    "conn={} stream={stream_id} 写 PROXY 头超时",
+                    data.connection.id
+                );
+                true
+            }
+        };
+        if failed {
+            send_open_error(&data, stream_id, Status::TargetUnreachable).await;
+            return Ok(());
+        }
+    }
+
     let ack = OpenAck { status: Status::Ok };
     if !data.send(FrameType::OpenAck, stream_id, ack.encode().to_vec()) {
         data.remove_stream(stream_id);
@@ -1203,6 +1636,34 @@ async fn handle_open(
 
     stream_relay(data, stream_id, target, rx).await;
     Ok(())
+}
+
+/// 归一化 IPv4-mapped 地址；目的 IP 未指定时按源地址族补全。
+/// 与 Tokio 客户端一致：源/目的地址族不一致（或 mapped 归一化后不一致）
+/// 时无法构造 PP 头，返回 `None`。
+fn normalize_destination(source: SocketAddr, destination: SocketAddr) -> Option<SocketAddr> {
+    let source_ip = normalize_ip(source.ip());
+    let destination_ip = normalize_ip(destination.ip());
+    let destination_ip = if destination_ip.is_unspecified() {
+        if source_ip.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        }
+    } else {
+        destination_ip
+    };
+    if source_ip.is_ipv4() != destination_ip.is_ipv4() {
+        return None;
+    }
+    Some(SocketAddr::new(destination_ip, destination.port()))
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(value) => value.to_ipv4_mapped().map_or(IpAddr::V6(value), IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
 }
 
 async fn send_open_error(data: &DataConnection, stream_id: u32, status: Status) {
@@ -1565,6 +2026,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded();
         let closed = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
+        let active_streams = Arc::new(AtomicU32::new(0));
         let connection = Arc::new(Connection {
             id: 1,
             tx,
@@ -1572,6 +2034,8 @@ mod tests {
             notify: notify.clone(),
             max_frame: 16 * 1024,
             draining: AtomicBool::new(false),
+            active_streams: active_streams.clone(),
+            pending_bytes: Arc::new(AtomicU64::new(0)),
         });
         let data = Arc::new(DataConnection {
             connection,
@@ -1581,6 +2045,8 @@ mod tests {
             connection_max: MAX_CONNECTION_WINDOW,
             window_notify: Notify::new(),
             stream_notify: Notify::new(),
+            stats: Arc::new(PoolStats::default()),
+            active_streams,
             recv_connection: Mutex::new(8 * 1024 * 1024),
             connection_recv_initial: 8 * 1024 * 1024,
             stream_recv_initial: 256 * 1024,
@@ -1635,5 +2101,208 @@ mod tests {
             updates.iter().all(|(id, _)| *id != 7),
             "流已移除，不再回填流级窗口"
         );
+    }
+
+    #[test]
+    fn destination_uses_source_family_when_unspecified() {
+        let source = "198.51.100.9:40000".parse().expect("源");
+        let destination = "0.0.0.0:5353".parse().expect("目的");
+        let normalized = normalize_destination(source, destination).expect("归一化");
+        assert_eq!(normalized, "0.0.0.0:5353".parse().expect("期望"));
+
+        let source = "[2001:db8::9]:40000".parse().expect("源");
+        let destination = "[::]:5353".parse().expect("目的");
+        let normalized = normalize_destination(source, destination).expect("归一化");
+        assert_eq!(normalized, "[::]:5353".parse().expect("期望"));
+    }
+
+    #[test]
+    fn destination_normalizes_ipv4_mapped() {
+        let source = "[::ffff:198.51.100.9]:40000".parse().expect("源");
+        let destination = "203.0.113.7:443".parse().expect("目的");
+        let normalized = normalize_destination(source, destination).expect("归一化");
+        assert_eq!(normalized, "203.0.113.7:443".parse().expect("期望"));
+    }
+
+    #[test]
+    fn destination_rejects_family_mismatch() {
+        let source = "198.51.100.9:40000".parse().expect("源");
+        let destination = "[2001:db8::7]:443".parse().expect("目的");
+        assert!(normalize_destination(source, destination).is_none());
+    }
+
+    #[test]
+    fn stream_accounting_returns_to_zero_and_duplicate_remove_is_idempotent() {
+        let (data, _rx, _closed, _notify) = test_data_connection();
+        let (tx1, _rx1) = mpsc::unbounded();
+        let (tx2, _rx2) = mpsc::unbounded();
+        assert!(data.insert_stream(1, Proto::Tcp, tx1));
+        assert!(data.insert_stream(2, Proto::Tcp, tx2));
+        assert_eq!(data.stats.active_streams.load(Ordering::Relaxed), 2);
+        assert_eq!(data.active_streams.load(Ordering::Relaxed), 2);
+
+        data.remove_stream(1);
+        assert_eq!(data.stats.active_streams.load(Ordering::Relaxed), 1);
+        assert_eq!(data.active_streams.load(Ordering::Relaxed), 1);
+        // 重复移除（例如 RST 已清槽后中继收尾再调一次）不得重复扣减。
+        data.remove_stream(1);
+        assert_eq!(data.stats.active_streams.load(Ordering::Relaxed), 1);
+
+        data.close_streams();
+        assert_eq!(data.stats.active_streams.load(Ordering::Relaxed), 0);
+        assert_eq!(data.active_streams.load(Ordering::Relaxed), 0);
+        data.close_streams();
+        assert_eq!(data.stats.active_streams.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn connection_send_tracks_and_writer_releases_pending_data_bytes() {
+        let (tx, mut rx) = mpsc::unbounded::<WriterMessage>();
+        let pending = Arc::new(AtomicU64::new(0));
+        let connection = Connection {
+            id: 9,
+            tx,
+            closed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            max_frame: 16 * 1024,
+            draining: AtomicBool::new(false),
+            active_streams: Arc::new(AtomicU32::new(0)),
+            pending_bytes: pending.clone(),
+        };
+        // 只有 Data 计入待发送字节；非 Data 帧不计入。
+        assert!(connection.send(FrameType::Ping, 0, vec![0u8; 8]));
+        assert!(connection.send(FrameType::Data, 1, vec![0u8; 100]));
+        connection.try_send(FrameType::Data, 1, vec![0u8; 40]);
+        connection.try_send(FrameType::Close, 1, vec![0u8; 5]);
+        assert_eq!(pending.load(Ordering::Relaxed), 140);
+        while let Ok(message) = rx.try_recv() {
+            take_pending(&pending, &message);
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pool_state_tracks_peak_load_and_skips_draining_candidates() {
+        let pool = PoolState::new(32 * 1024 * 1024);
+        let make = |id: u64, active: u32, pending: u64| {
+            let (tx, _rx) = mpsc::unbounded::<WriterMessage>();
+            Arc::new(Connection {
+                id,
+                tx,
+                closed: Arc::new(AtomicBool::new(false)),
+                notify: Arc::new(Notify::new()),
+                max_frame: 16 * 1024,
+                draining: AtomicBool::new(false),
+                active_streams: Arc::new(AtomicU32::new(active)),
+                pending_bytes: Arc::new(AtomicU64::new(pending)),
+            })
+        };
+        let busy = make(1, 5, 4 * 1024 * 1024);
+        let idle = make(2, 1, 1024);
+        pool.register(busy.clone());
+        pool.register(idle.clone());
+        assert_eq!(pool.max_active_streams(), 5);
+        assert_eq!(pool.max_pending_bytes(), 4 * 1024 * 1024);
+        // 活跃流最少且不超过阈值的连接是缩容候选。
+        let candidate = pool.pick_draining_candidate(4).expect("应有候选");
+        assert!(Arc::ptr_eq(&candidate, &idle));
+        assert!(pool.pick_draining_candidate(0).is_none());
+        // 已排空的连接不再被选为候选。
+        idle.draining.store(true, Ordering::Relaxed);
+        assert!(pool.pick_draining_candidate(4).is_none());
+        // 注销后不再参与峰值统计。
+        pool.unregister(&busy);
+        assert_eq!(pool.max_active_streams(), 1);
+        assert_eq!(pool.max_pending_bytes(), 1024);
+        // shutdown_all 关闭所有在册连接。
+        pool.shutdown_all();
+        assert!(idle.closed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn reaper_removes_only_finished_slot_tasks() {
+        let runtime = Runtime::new().expect("Compio 运行时");
+        runtime.block_on(async {
+            let mut pool: Vec<compio::runtime::JoinHandle<()>> = Vec::new();
+            pool.push(spawn_connection(async {}));
+            pool.push(spawn_connection(async {
+                futures_util::future::pending::<()>().await;
+            }));
+            time::sleep(Duration::from_millis(30)).await;
+            reap_finished_data_tasks(&mut pool).await;
+            assert_eq!(pool.len(), 1, "只应移除已结束的任务");
+            assert!(!pool[0].is_finished(), "仍在运行的任务应保留");
+            drop(pool);
+        });
+    }
+
+    #[test]
+    fn pool_connection_guard_unregisters_closes_and_releases_streams_on_drop() {
+        let (data, _rx, closed, _notify) = test_data_connection();
+        let pool = Arc::new(PoolState::new(32 * 1024 * 1024));
+        pool.register(data.connection.clone());
+        let (stream_tx, _stream_rx) = mpsc::unbounded();
+        assert!(data.insert_stream(5, Proto::Tcp, stream_tx));
+        assert_eq!(pool.max_active_streams(), 1);
+
+        let guard = PoolConnectionGuard {
+            pool: pool.clone(),
+            connection: data.connection.clone(),
+            data: data.clone(),
+        };
+        drop(guard);
+        assert!(
+            !pool
+                .connections
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| Arc::ptr_eq(c, &data.connection)),
+            "守卫 drop 应注销连接"
+        );
+        assert!(closed.load(Ordering::Relaxed), "守卫 drop 应关闭连接");
+        assert_eq!(data.stats.active_streams.load(Ordering::Relaxed), 0);
+        assert_eq!(data.active_streams.load(Ordering::Relaxed), 0);
+        assert_eq!(data.admission.used(), 0);
+    }
+
+    #[test]
+    fn key_fallback_only_for_pre_auth_key_failures() {
+        let io: anyhow::Error = Error::Malformed("握手 I/O 失败").into();
+        assert!(handshake_error_allows_key_fallback(&io));
+        let peer: anyhow::Error = Error::PeerClosed.into();
+        assert!(handshake_error_allows_key_fallback(&peer));
+        let unauthorized: anyhow::Error = Error::HandshakeRejected {
+            status: Status::Unauthorized,
+            reason: String::new(),
+        }
+        .into();
+        assert!(handshake_error_allows_key_fallback(&unauthorized));
+        for status in [
+            Status::BadMac,
+            Status::BadVersion,
+            Status::NoSuite,
+            Status::UnsupportedCaps,
+            Status::Malformed,
+            Status::Internal,
+        ] {
+            let rejected: anyhow::Error = Error::HandshakeRejected {
+                status,
+                reason: String::new(),
+            }
+            .into();
+            assert!(
+                !handshake_error_allows_key_fallback(&rejected),
+                "{status:?} 不应换钥匙重试"
+            );
+        }
+        let version: anyhow::Error = Error::UnsupportedVersion {
+            got: 2,
+            supported: 1,
+        }
+        .into();
+        assert!(!handshake_error_allows_key_fallback(&version));
+        let token: anyhow::Error = Error::UnknownToken.into();
+        assert!(!handshake_error_allows_key_fallback(&token));
     }
 }

@@ -43,6 +43,8 @@ jobs:
         env:
           CARGO_TARGET_DIR: target
       - run: bash tests/e2e_compio_interop.sh
+      # 多公钥轮换回退：Compio↔Compio、Tokio↔Tokio 与两个跨后端组合
+      - run: bash tests/e2e_compio_rotation.sh
 
   e2e:
     runs-on: ubuntu-latest

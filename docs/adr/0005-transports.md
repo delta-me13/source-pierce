@@ -10,7 +10,7 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 
 | 协议 | Tokio 后端 | Compio 后端 | 备注 |
 |---|---|---|---|
-| **TCP** | `tokio::net::TcpListener` + `proxy-protocol-rs` | `compio::net::TcpListener`（第一步仅 TCP；无入口/出口 PP） | 两端均成熟 |
+| **TCP** | `tokio::net::TcpListener` + `proxy-protocol-rs` | `compio::net::TcpListener`（第一步仅 TCP；入口/出口 PP v1/v2 已补齐） | 两端均成熟 |
 | **KCP** | `kcp 0.5.3` sans-IO + 自建 UDP mux（见 ADR-0020；不用内置 AES/FEC） | 无现成 crate，基于同一 sans-IO 状态机 + `compio::net::UdpSocket` 自定义驱动 | Compio 侧为主要工程成本 |
 | **QUIC** | `quinn`（基于 `quinn-proto`） | `compio-quic`（基于 `quinn-proto`） | 双运行时支持最完整，共享协议核心 |
 
@@ -39,6 +39,8 @@ TCP、KCP、QUIC 作为三种可选传输，每种传输在双运行时下的实
 > 2026-12-22 评审修复：`GoAway{scale_down}` 排空改为不阻塞帧循环（Tokio/Compio 服务端）；Compio 接收窗口信用绑定入队租约、对端 RST 立即取消 writer、writer 失败通知中继、`Open` 到达即登记流并缓冲 `OpenAck` 前 `Data`；共享限速对 IPv4-mapped 地址归一化；控制连接退避按稳定 10 s 重置。Compio 与 Tokio 的 TCP 互通已由 `tests/e2e_compio_interop.sh` 双向验证。
 >
 > 2026-12-22 CI 修复：Linux 上 `compio-driver` 在未启用 `io-uring`/`polling` feature 时会编译为 stub 驱动，首次 I/O 即 panic；workspace 为 `compio` 启用 `io-uring` + `polling`，Linux 优先 io-uring、不可用时回退 polling，Windows 仍使用 IOCP。
+>
+> 2026-12-22 Compio TCP 能力补齐：入口/出口 PROXY protocol v1/v2（`trusted_proxies`、独立 PP 端口）、`auto` 数据连接池扩缩与 TCP 多公钥轮换回退已与 Tokio 对齐；`tests/e2e_compio.sh` 增补 PP 与 auto 场景，新增 `tests/e2e_compio_rotation.sh`。Compio 侧仍仅 TCP，UDP 转发与 QUIC/KCP 留待后续。
 
 ## 备选方案
 

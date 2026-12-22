@@ -209,68 +209,112 @@ async fn connect_handshake(
     dialer: &Dialer,
 ) -> Result<(ClientEstablished, SessionCodec, FramedRead, FramedWrite)> {
     let timeout_duration = Duration::from_secs(10);
-    let stream = match config.transport {
-        Transport::Tcp => timeout(timeout_duration, srcp_transport::connect(config.server))
-            .await
-            .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
-            .with_context(|| format!("连接服务端 {} 失败", config.server))?,
-        Transport::Quic => {
-            let Dialer::Quic(connector) = dialer else {
-                anyhow::bail!("QUIC 连接器未初始化");
-            };
-            let stream = timeout(timeout_duration, connector.connect(config.server))
-                .await
-                .map_err(|_| anyhow::anyhow!("QUIC 连接服务端 {} 超时", config.server))?
-                .with_context(|| format!("QUIC 连接服务端 {} 失败", config.server))?;
-            srcp_transport::Stream::quic(stream)
-        }
-        Transport::Kcp => {
-            let Dialer::Kcp(connector) = dialer else {
-                anyhow::bail!("KCP 连接器未初始化");
-            };
-            let stream = connector
-                .connect()
-                .with_context(|| format!("KCP 连接服务端 {} 失败", config.server))?;
-            srcp_transport::Stream::kcp(stream)
-        }
+    // TCP 多公钥轮换：按配置顺序尝试，当前公钥不被服务端接受（未切换或已切走）
+    // 时回退到下一把；QUIC/KCP 仍只用第一把（QUIC 的其余公钥只作证书 pin）。
+    let keys: &[srcp_core::crypto::PublicKey] = if config.transport == Transport::Tcp {
+        &config.public_keys
+    } else {
+        std::slice::from_ref(&config.public_key)
     };
-    let quic_info = stream.quic_info().cloned();
-    let kcp_info = stream.kcp_info().cloned();
-    let mut framed = FramedStream::new(stream);
-    let (established, codec) = client_handshake(&mut framed, config).await?;
-    if let Some(info) = quic_info {
-        println!(
-            "QUIC 已连接 {}，conn_id={}，key_id={}，SNI={}，ALPN={}",
-            config.server,
-            info.conn_id,
-            config.public_key.key_id_hex(),
-            config.server_name,
-            info.alpn.as_deref().unwrap_or("<none>")
-        );
+    let mut last_error: Option<anyhow::Error> = None;
+    for (index, key) in keys.iter().enumerate() {
+        let stream = match config.transport {
+            Transport::Tcp => timeout(timeout_duration, srcp_transport::connect(config.server))
+                .await
+                .map_err(|_| anyhow::anyhow!("连接服务端 {} 超时", config.server))?
+                .with_context(|| format!("连接服务端 {} 失败", config.server))?,
+            Transport::Quic => {
+                let Dialer::Quic(connector) = dialer else {
+                    anyhow::bail!("QUIC 连接器未初始化");
+                };
+                let stream = timeout(timeout_duration, connector.connect(config.server))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("QUIC 连接服务端 {} 超时", config.server))?
+                    .with_context(|| format!("QUIC 连接服务端 {} 失败", config.server))?;
+                srcp_transport::Stream::quic(stream)
+            }
+            Transport::Kcp => {
+                let Dialer::Kcp(connector) = dialer else {
+                    anyhow::bail!("KCP 连接器未初始化");
+                };
+                let stream = connector
+                    .connect()
+                    .with_context(|| format!("KCP 连接服务端 {} 失败", config.server))?;
+                srcp_transport::Stream::kcp(stream)
+            }
+        };
+        let quic_info = stream.quic_info().cloned();
+        let kcp_info = stream.kcp_info().cloned();
+        let mut framed = FramedStream::new(stream);
+        let (established, codec) = match client_handshake(&mut framed, config, *key).await {
+            Ok(value) => value,
+            Err(error) => {
+                if index + 1 < keys.len() && handshake_error_allows_key_fallback(&error) {
+                    eprintln!(
+                        "使用服务端公钥 {} 握手失败：{error}；尝试下一把公钥（轮换回退）",
+                        key.key_id_hex()
+                    );
+                    last_error = Some(error);
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        if index > 0 {
+            println!(
+                "服务端公钥回退成功：使用第 {} 把公钥 {}",
+                index + 1,
+                key.key_id_hex()
+            );
+        }
+        if let Some(info) = quic_info {
+            println!(
+                "QUIC 已连接 {}，conn_id={}，key_id={}，SNI={}，ALPN={}",
+                config.server,
+                info.conn_id,
+                key.key_id_hex(),
+                config.server_name,
+                info.alpn.as_deref().unwrap_or("<none>")
+            );
+        }
+        if let Some(info) = kcp_info {
+            println!(
+                "KCP 已连接 {}，conv={}，key_id={}，local={}",
+                config.server,
+                info.conv,
+                key.key_id_hex(),
+                info.local
+            );
+        }
+        let (read, write) = framed.into_split();
+        return Ok((established, codec, read, write));
     }
-    if let Some(info) = kcp_info {
-        println!(
-            "KCP 已连接 {}，conv={}，key_id={}，local={}",
-            config.server,
-            info.conv,
-            config.public_key.key_id_hex(),
-            info.local
-        );
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("没有可用的服务端公钥")))
+}
+
+/// 是否值得用下一把公钥重试：当前公钥在预认证阶段不被接受时，服务端会
+/// 静默断开，客户端表现为握手 I/O 失败/超时；而服务端已明确回 `HandshakeError`
+/// （如 `BadMac`/版本或套件不匹配）说明握手已到达认证阶段，换钥匙无济于事。
+fn handshake_error_allows_key_fallback(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<Error>() {
+        Some(Error::Malformed(_)) | Some(Error::PeerClosed) => true,
+        // 某些实现可能对未知身份显式回 `HandshakeError{Unauthorized}`。
+        Some(Error::HandshakeRejected { status, .. }) => *status == Status::Unauthorized,
+        _ => false,
     }
-    let (read, write) = framed.into_split();
-    Ok((established, codec, read, write))
 }
 
 async fn client_handshake(
     framed: &mut FramedStream,
     config: &Config,
+    public_key: srcp_core::crypto::PublicKey,
 ) -> Result<(ClientEstablished, SessionCodec)> {
     let mut caps = Caps::NONE;
     if config.zstd {
         caps = Caps::from_bits(caps::ZSTD);
     }
     let mut handshake = ClientHandshake::new(ClientConfig {
-        public_key: config.public_key,
+        public_key,
         token: config.token.clone(),
         transport: config.transport,
         caps,
@@ -974,7 +1018,9 @@ async fn control_loop(
                         }
                     }
                     FrameType::Pong | FrameType::RegisterAck => {}
-                    FrameType::GoAway => break,
+                    // 与 Compio 客户端一致：控制连接收到 GoAway 视为会话结束，
+                    // 回到 serve 的退避重连循环，而不是当作正常退出结束进程。
+                    FrameType::GoAway => bail!("控制连接收到 GoAway"),
                     other => {
                         let goaway = srcp_core::session::GoAway {
                             code: GoAwayCode::ProtocolError,
@@ -1280,6 +1326,20 @@ impl DataConnection {
         }
     }
 
+    /// 对端 `Close{RST}` 直接移除流状态：返回事件通道用于投递 `Close`，并一次性
+    /// 释放 UDP 重组预算、扣减全局/连接活跃流计数（重复调用幂等）。
+    fn take_stream_on_rst(&self, stream_id: u32) -> Option<mpsc::Sender<StreamEvent>> {
+        let slot = self
+            .streams
+            .lock()
+            .expect("streams 锁")
+            .remove(&stream_id)?;
+        self.release_reassembly(&slot);
+        self.stats.active_streams.fetch_sub(1, Ordering::Relaxed);
+        self.active_streams.fetch_sub(1, Ordering::Relaxed);
+        Some(slot.tx)
+    }
+
     fn close_streams(&self) {
         let mut streams = self.streams.lock().expect("streams 锁");
         let count = streams.len() as u32;
@@ -1537,13 +1597,13 @@ async fn data_loop_inner(
                     }
                     FrameType::Close => {
                         let close = Close::decode(frame.payload())?;
-                        let tx = {
-                            let mut streams = data.streams.lock().expect("streams 锁");
-                            if close.is_rst() {
-                                streams.remove(&frame.stream_id()).map(|slot| slot.tx)
-                            } else {
-                                streams.get(&frame.stream_id()).map(|slot| slot.tx.clone())
-                            }
+                        let tx = if close.is_rst() {
+                            // RST 直接移除流状态：统一经 helper 扣减活跃流计数并
+                            // 释放 UDP 重组预算（否则中继稍后 remove_stream 找不到
+                            // 槽位，预算会永久泄漏、计数会偏高）。
+                            data.take_stream_on_rst(frame.stream_id())
+                        } else {
+                            data.stream_tx(frame.stream_id())
                         };
                         if let Some(tx) = tx {
                             let _ = tx.try_send(StreamEvent::Close(close));
@@ -2294,5 +2354,80 @@ mod tests {
         // 迟到帧不污染重组预算，也不计活动流。
         assert_eq!(connection.reassembly_budget.used(), 0);
         assert_eq!(connection.active_streams.load(Ordering::Relaxed), 0);
+    }
+
+    /// 回归：对端 RST 直接移除 UDP 流时，必须同时释放未重组完的分片预算
+    /// 并扣减活跃流计数（中继稍后的 remove_stream 找不到槽位，不能替它补）。
+    #[test]
+    fn rst_removes_udp_stream_releases_reassembly_budget_and_counts() {
+        let connection = connection(1);
+        let (tx, _rx) = mpsc::channel(4);
+        let stream_id = 7;
+        assert!(connection.insert_stream(stream_id, Proto::Udp, tx));
+        assert_eq!(connection.active_streams.load(Ordering::Relaxed), 1);
+        assert_eq!(connection.stats.active_streams.load(Ordering::Relaxed), 1);
+        // 只收到 FIRST 分片，尚未收齐；预算与残片都应被占用。
+        let partial = connection
+            .push_datagram(
+                stream_id,
+                srcp_core::udp::datagram_flags(true, false),
+                b"partial-datagram",
+            )
+            .expect("首片应进入重组");
+        assert!(partial.is_none());
+        assert!(connection.reassembly_budget.used() > 0);
+
+        assert!(connection.take_stream_on_rst(stream_id).is_some());
+        assert_eq!(
+            connection.reassembly_budget.used(),
+            0,
+            "RST 必须归还重组预算"
+        );
+        assert_eq!(connection.active_streams.load(Ordering::Relaxed), 0);
+        assert_eq!(connection.stats.active_streams.load(Ordering::Relaxed), 0);
+        // 幂等：槽位已移除后再次调用不得重复扣减或下溢。
+        assert!(connection.take_stream_on_rst(stream_id).is_none());
+        assert_eq!(connection.active_streams.load(Ordering::Relaxed), 0);
+        assert_eq!(connection.stats.active_streams.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn key_fallback_only_for_pre_auth_key_failures() {
+        let io: anyhow::Error = Error::Malformed("握手 I/O 失败").into();
+        assert!(handshake_error_allows_key_fallback(&io));
+        let peer: anyhow::Error = Error::PeerClosed.into();
+        assert!(handshake_error_allows_key_fallback(&peer));
+        let unauthorized: anyhow::Error = Error::HandshakeRejected {
+            status: Status::Unauthorized,
+            reason: String::new(),
+        }
+        .into();
+        assert!(handshake_error_allows_key_fallback(&unauthorized));
+        for status in [
+            Status::BadMac,
+            Status::BadVersion,
+            Status::NoSuite,
+            Status::UnsupportedCaps,
+            Status::Malformed,
+            Status::Internal,
+        ] {
+            let rejected: anyhow::Error = Error::HandshakeRejected {
+                status,
+                reason: String::new(),
+            }
+            .into();
+            assert!(
+                !handshake_error_allows_key_fallback(&rejected),
+                "{status:?} 不应换钥匙重试"
+            );
+        }
+        let version: anyhow::Error = Error::UnsupportedVersion {
+            got: 2,
+            supported: 1,
+        }
+        .into();
+        assert!(!handshake_error_allows_key_fallback(&version));
+        let token: anyhow::Error = Error::UnknownToken.into();
+        assert!(!handshake_error_allows_key_fallback(&token));
     }
 }

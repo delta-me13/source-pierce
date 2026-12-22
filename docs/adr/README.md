@@ -53,6 +53,7 @@
 | 2026-12-22 | P5 第一步补齐：握手/`Attach` 失败限速提取为运行时无关 `limiter` 并接入 Compio；未实现 PP、`auto`、多公钥等配置启动 fail-closed；Compio 服务端 Ctrl+C 优雅关闭与两端 `GoAway{scale_down}` 排空；客户端共享协商 `buffer_bytes` 准入与带抖动退避；UDP/PP/`auto`/QUIC/KCP 仍未实现 | ADR-0010、0017、0005、p0-usage |
 | 2026-12-22 | P5 第一步验证补齐与评审修复：新增 Compio 重启重连/优雅关闭 E2E 与 Tokio↔Compio 跨后端互通 E2E 并接入 CI；修复 limiter IPv4-mapped 归一化、服务端 `GoAway{scale_down}` 排空阻塞帧循环、Compio 中继 RST/writer 失败与接收窗口泄漏、客户端 `Open` 前预注册、控制退避稳定性与控制 `GoAway` 重连；仍缺 UDP/PP/`auto`/多公钥/QUIC/KCP | ADR-0010、0017、0005、p0-usage |
 | 2026-12-22 | 推送后 CI 首跑修复：Linux 上 Compio 以 `default-features = false` 且未启用 `io-uring`/`polling` 时 `compio-driver` 为 stub 驱动，任何 I/O 都 panic；workspace `compio` 启用 `io-uring` + `polling`（Linux 优先 io-uring、失败回退 polling；Windows 仍为 IOCP），`Cargo.lock` 新增 `io-uring 0.7.17` | Compio 依赖、构建说明、CI Linux、路线图 |
+| 2026-12-22 | Compio TCP 能力缺口补齐：服务端入口 PROXY protocol v1/v2（`trusted_proxies`、独立 `proxy_protocol_port` 或占用主端口，源/目的写入 `Open`）、客户端出口 PP v1/v2（连目标后 `OpenAck` 前写出）、`data_connections = "auto"` 扩缩（会话级 PoolState、活跃流/待发送字节统计、缩容 `GoAway{scale_down}`）、TCP 多公钥按序回退（Tokio/Compio 一致，QUIC 其余公钥仍仅作 pin）；修复 `read_exact([u8; N])` Copy 副本与客户端 RST 活跃流计数漏减；新增 rotation E2E 与 PP/auto 场景；仍缺 UDP/QUIC/KCP | ADR-0010、0017、0005、p0-usage、tests/e2e_compio*.sh |
 
 ## 索引
 
